@@ -1,4 +1,4 @@
-/* app.js – Main application controller. KJV Study PWA v6.38.0
+/* app.js – Main application controller. KJV Study PWA v6.59.0
    Client-side only. Personal data never leaves the device.
    Highlight system: solid background fills + mandatory pure black/white contrast text.
 */
@@ -11,6 +11,612 @@ import { buildThenKindNow } from './then-kind-now.js';
 import { kjvEnglishSense, phraseUnitAt } from './kjv-english.js';
 import { suggestSubjectHeadings, getSubjectHeading, formatSubjectRef } from './subject-aliases.js';
 import { lookupPackTopics, packTopicCount } from './topics-search.js';
+import * as precision from './precision.js';
+
+// ---------- App version (keep in lockstep with sw.js CACHE_NAME and version.json) ----------
+const APP_VERSION = '6.69.0';
+const THEO_API = 'https://bible.helloao.org/api/d/theographic';
+let theoPlacesIndex = null;
+let theoPlacesIndexPromise = null;
+
+function theoFetchJson(url) {
+  return fetch(url, { cache: 'default' }).then((r) => {
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return r.json();
+  });
+}
+
+function loadTheoPlacesIndex() {
+  if (theoPlacesIndex) return Promise.resolve(theoPlacesIndex);
+  if (theoPlacesIndexPromise) return theoPlacesIndexPromise;
+  theoPlacesIndexPromise = theoFetchJson(THEO_API + '/places.json')
+    .then((data) => {
+      theoPlacesIndex = Array.isArray(data.places) ? data.places : [];
+      return theoPlacesIndex;
+    })
+    .catch((err) => {
+      theoPlacesIndexPromise = null;
+      throw err;
+    });
+  return theoPlacesIndexPromise;
+}
+
+function formatPlaceRef(ref) {
+  if (!ref) return '';
+  const book = ref.book || '';
+  const ch = ref.chapter != null ? ref.chapter : '';
+  const v = ref.verse != null ? ref.verse : '';
+  return v ? book + ' ' + ch + ':' + v : book + ' ' + ch;
+}
+
+function placeDisplayName(p) {
+  return (p && (p.kjvName || p.name)) || 'Place';
+}
+
+function placeCoords(p) {
+  const lat = Number(p && p.latitude);
+  const lon = Number(p && p.longitude);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  return { lat, lon };
+}
+
+function haversineMiles(a, b) {
+  const R = 3958.7613;
+  const rad = (d) => d * Math.PI / 180;
+  const dLat = rad(b.lat - a.lat);
+  const dLon = rad(b.lon - a.lon);
+  const s = Math.sin(dLat / 2) ** 2 +
+    Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(s)));
+}
+
+function formatMilesKm(miles) {
+  const km = miles * 1.609344;
+  const mTxt = miles >= 10 ? miles.toFixed(0) : miles.toFixed(1);
+  const kTxt = km >= 10 ? km.toFixed(0) : km.toFixed(1);
+  return mTxt + ' mi / ' + kTxt + ' km';
+}
+
+function walkEstimate(miles) {
+  if (miles < 8) return 'under 1 day on foot';
+  const d = Math.max(1, Math.round(miles / 18));
+  return '~' + d + (d === 1 ? ' day' : ' days') + ' on foot';
+}
+
+function sameMapPoint(a, b) {
+  return Math.abs(a.lat - b.lat) < 0.01 && Math.abs(a.lon - b.lon) < 0.01;
+}
+
+function placeNameKey(s) {
+  return String(s || '').toLowerCase().replace(/[^a-z]/g, '').replace(/h$/, '');
+}
+
+function chapterRegionPhrases(bookId, chapter) {
+  const re = /\b(?:mount|land of(?: the)?|city of)\s+([A-Za-z][A-Za-z'-]+)/gi;
+  const out = [];
+  const seen = new Set();
+  let empty = 0;
+  for (let v = 1; v <= 90; v++) {
+    const text = bible.getVerseText(books, bookId, chapter, v);
+    if (!text) {
+      empty += 1;
+      if (empty >= 2 && v > 2) break;
+      continue;
+    }
+    empty = 0;
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(text))) {
+      const label = m[0].replace(/\s+/g, ' ');
+      const key = label.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ label, verse: v, name: m[1] });
+    }
+  }
+  return out;
+}
+
+function chapterWalkHtml(places) {
+  const ordered = (places || []).slice().sort((a, b) => {
+    const av = (a.verses && a.verses[0]) || 0;
+    const bv = (b.verses && b.verses[0]) || 0;
+    return av - bv || naturalCompare(placeDisplayName(a), placeDisplayName(b));
+  });
+  if (!ordered.length) {
+    return '<p class="theme-note">No named places in this chapter’s place file.</p>';
+  }
+  const rows = ordered.map((p) => {
+    const verses = Array.isArray(p.verses) && p.verses.length ? p.verses.join(', ') : '';
+    const kind = p.featureType ? ' · ' + escapeHtml(p.featureType) : '';
+    const coord = placeCoords(p);
+    return '<li>' + escapeHtml(placeDisplayName(p)) +
+      (verses ? ' · v. ' + escapeHtml(verses) : '') +
+      kind +
+      (coord ? '' : ' · no coordinates') +
+      '</li>';
+  }).join('');
+  const coords = ordered.map(placeCoords).filter(Boolean);
+  let route = '';
+  if (coords.length < 2) {
+    route = '<p class="theme-note">Not enough coordinates to measure a walk.</p>';
+  } else if (coords.every((c) => sameMapPoint(c, coords[0]))) {
+    route = '<p class="theme-note">Not a measured route. These names share one map point, so a line would read 0 miles. That is not how far they walked.</p>';
+  } else {
+    let miles = 0;
+    for (let i = 1; i < coords.length; i++) miles += haversineMiles(coords[i - 1], coords[i]);
+    route = '<p class="theme-note">Straight-line legs in verse order: ' + formatMilesKm(miles) + ' · ' + walkEstimate(miles) + '. Not a road path.</p>';
+  }
+  const keys = new Set(ordered.map((p) => placeNameKey(placeDisplayName(p))));
+  const missing = chapterRegionPhrases(currentBookId, currentChapter).filter((ph) => !keys.has(placeNameKey(ph.name)));
+  const missingHtml = missing.length
+    ? '<p class="theme-note">In the verse, not a separate map point: ' +
+      missing.map((ph) => escapeHtml(ph.label) + ' (v. ' + ph.verse + ')').join('; ') + '.</p>'
+    : '';
+  return '<div class="places-walk"><p class="theme-step">Places in this chapter</p><ol class="places-walk-list">' +
+    rows + '</ol>' + route + missingHtml +
+    '<p class="theme-note">Tap a name for the map. Add place still measures two cities only when their coordinates differ.</p></div>';
+}
+
+
+const CHAPTER_PICTURES = {
+  "1sa:9": {
+    title: "1 Samuel 9 · donkey search",
+    note: "Picture only. Gold is a usual site. Blue is a proposed district. Rings are regions, not towns. Shalishah and Shaalim are disputed. The place file puts those names on one point; that point is not used here.",
+    marks: [
+      { name: "Gibeah", kind: "town", role: "Home, named in 1 Samuel 10:26. Usual site: Tell el-Ful.", lat: 31.8233, lon: 35.2311, order: 1, certainty: "usual" },
+      { name: "Mount Ephraim", kind: "region", role: "Hill country they passed through (v. 4). Not a town.", lat: 32.02, lon: 35.12, radius: 16000, certainty: "region" },
+      { name: "Shalishah", kind: "district", role: "Proposed: Khirbet Sirisiya, the Baal-shalishah site about 15 Roman miles north of Lydda.", lat: 32.1105, lon: 35.0126, order: 2, certainty: "proposed" },
+      { name: "Shaalim", kind: "district", role: "Proposed: land of Shual near Ophrah of Benjamin (et-Taiyibeh). Site disputed.", lat: 31.9533, lon: 35.2994, order: 3, certainty: "proposed" },
+      { name: "Land of Benjamin", kind: "region", role: "Tribe district they passed through (v. 4). Not a town.", lat: 31.90, lon: 35.25, radius: 14000, certainty: "region" },
+      { name: "Zuph", kind: "district", role: "District of Ramah. Usual site: er-Ram. Samuel’s city is in this land (v. 5–6).", lat: 31.8500, lon: 35.2317, order: 4, certainty: "usual" }
+    ]
+  }
+};
+
+function chapterPicture() {
+  return CHAPTER_PICTURES[currentBookId + ":" + currentChapter] || null;
+}
+
+function openChapterPicture() {
+  const pic = chapterPicture();
+  if (!pic) return;
+  const stops = pic.marks.filter((m) => m.order).sort((a, b) => a.order - b.order);
+  const legs = [];
+  let total = 0;
+  for (let i = 1; i < stops.length; i++) {
+    const miles = haversineMiles(stops[i - 1], stops[i]);
+    total += miles;
+    legs.push(stops[i - 1].name + " → " + stops[i].name + ": " + formatMilesKm(miles));
+  }
+  const mileLine = "Straight line " + formatMilesKm(total) + " · " + walkEstimate(total) + ". Not a road.";
+  const overlay = showOverlay(`
+    <div class="places-fs">
+      <div class="places-fs-bar">
+        <h2 class="places-fs-title">${escapeHtml(pic.title)}</h2>
+        <button type="button" class="places-fs-close" id="pic-close">Close</button>
+      </div>
+      <div class="places-fs-map-wrap">
+        <div id="pic-map" class="places-fs-map"></div>
+        <div class="pic-legend" id="pic-legend"></div>
+        <div class="places-compass" aria-hidden="true">
+          <span class="places-compass-n">N</span>
+          <span class="places-compass-e">E</span>
+          <span class="places-compass-s">S</span>
+          <span class="places-compass-w">W</span>
+          <span class="places-compass-needle"></span>
+        </div>
+      </div>
+      <div class="places-fs-dist" id="pic-dist">${escapeHtml(mileLine)}</div>
+      <div class="places-fs-dock">
+        <button type="button" class="places-fs-notes-btn" id="pic-notes-btn">Notes</button>
+        <button type="button" class="places-fs-close" id="pic-close-2">Close</button>
+      </div>
+      <div class="places-fs-notes" id="pic-notes" hidden></div>
+    </div>
+  `);
+  const close = () => closeOverlay(overlay);
+  const c1 = $("#pic-close", overlay);
+  const c2 = $("#pic-close-2", overlay);
+  if (c1) c1.onclick = close;
+  if (c2) c2.onclick = close;
+  const distEl = $("#pic-dist", overlay);
+  const notesEl = $("#pic-notes", overlay);
+  const notesBtn = $("#pic-notes-btn", overlay);
+  if (notesEl) {
+    notesEl.innerHTML = "<p class=\"theme-note\">" + escapeHtml(pic.note) + "</p>" +
+      legs.map((line) => "<div>" + escapeHtml(line) + "</div>").join("") +
+      "<p class=\"theme-note\">" + escapeHtml(mileLine) + "</p>" +
+      pic.marks.map((m) => "<div><strong>" + escapeHtml(m.order ? (m.order + " " + m.name) : m.name) + "</strong> · " + escapeHtml(m.kind) + " · " + escapeHtml(m.role) + "</div>").join("");
+  }
+  if (notesBtn && notesEl) {
+    notesBtn.onclick = () => {
+      const open = notesEl.hasAttribute("hidden");
+      if (open) notesEl.removeAttribute("hidden");
+      else notesEl.setAttribute("hidden", "");
+      notesBtn.textContent = open ? "Hide notes" : "Notes";
+    };
+  }
+  const legend = $("#pic-legend", overlay);
+  if (legend) {
+    legend.innerHTML = stops.map((m) => "<div><b>" + m.order + "</b> " + escapeHtml(m.name) + "</div>").join("") +
+      "<div class=\"pic-legend-key\">Gold usual · Blue proposed · Ring region</div>";
+  }
+  ensureLeaflet().then((L) => {
+    const el = $("#pic-map", overlay);
+    if (!el || !L) return;
+    const map = L.map(el, { zoomControl: true, attributionControl: true }).setView([31.95, 35.15], 9);
+    L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}", {
+      maxZoom: 19,
+      attribution: "Tiles &copy; Esri"
+    }).addTo(map);
+    const bounds = [];
+    pic.marks.forEach((m) => {
+      if (m.kind === "region") {
+        const circle = L.circle([m.lat, m.lon], {
+          radius: m.radius || 12000,
+          color: "#c9a227",
+          weight: 1,
+          fillColor: "#c9a227",
+          fillOpacity: 0.06
+        }).addTo(map);
+        circle.on("click", () => { if (distEl) distEl.textContent = m.name + " · region. " + m.role; });
+        return;
+      }
+      bounds.push([m.lat, m.lon]);
+      const proposed = m.certainty === "proposed";
+      const fill = proposed ? "#3d8bfd" : "#e0a100";
+      const icon = L.divIcon({
+        className: "pic-pin-wrap",
+        html: "<span class=\"pic-pin\" style=\"background:" + fill + "\">" + m.order + "</span>",
+        iconSize: [28, 28],
+        iconAnchor: [14, 14]
+      });
+      L.marker([m.lat, m.lon], { icon: icon, title: m.name }).addTo(map)
+        .on("click", () => { if (distEl) distEl.textContent = m.order + " " + m.name + " · " + m.kind + ". " + m.role; });
+    });
+    if (stops.length > 1) {
+      L.polyline(stops.map((m) => [m.lat, m.lon]), {
+        color: "#f0c14a",
+        weight: 3,
+        opacity: 0.9,
+        dashArray: "8 6"
+      }).addTo(map);
+    }
+    if (bounds.length) map.fitBounds(bounds, { padding: [48, 48], maxZoom: 10 });
+    const size = () => map.invalidateSize();
+    setTimeout(size, 50);
+    setTimeout(size, 300);
+  }).catch(() => {
+    const el = $("#pic-map", overlay);
+    if (el) el.innerHTML = "<p class=\"theme-note\" style=\"padding:1rem\">Map could not load.</p>";
+  });
+}
+
+function searchTheoPlaces(all, qRaw) {
+  const q = String(qRaw || '').trim().toLowerCase();
+  if (q.length < 2) return [];
+  return all.filter((p) => {
+    const n = String(p.name || '').toLowerCase();
+    const k = String(p.kjvName || '').toLowerCase();
+    const id = String(p.id || '').toLowerCase();
+    return n.includes(q) || k.includes(q) || id.includes(q);
+  }).slice(0, 20);
+}
+
+function osmEmbedSrc(lat, lon) {
+  const pad = 0.18;
+  const west = lon - pad;
+  const east = lon + pad;
+  const south = lat - pad * 0.7;
+  const north = lat + pad * 0.7;
+  return 'https://www.openstreetmap.org/export/embed.html?bbox=' +
+    encodeURIComponent(west + ',' + south + ',' + east + ',' + north) +
+    '&layer=mapnik&marker=' + encodeURIComponent(lat + ',' + lon);
+}
+
+let leafletLoading = null;
+function ensureLeaflet() {
+  if (window.L && typeof window.L.map === 'function') return Promise.resolve(window.L);
+  if (leafletLoading) return leafletLoading;
+  leafletLoading = new Promise((resolve, reject) => {
+    const cssId = 'leaflet-css';
+    if (!document.getElementById(cssId)) {
+      const link = document.createElement('link');
+      link.id = cssId;
+      link.rel = 'stylesheet';
+      link.href = './leaflet.css';
+      document.head.appendChild(link);
+    }
+    const script = document.createElement('script');
+    script.src = './leaflet.js';
+    script.onload = () => resolve(window.L);
+    script.onerror = () => {
+      leafletLoading = null;
+      reject(new Error('Leaflet failed to load'));
+    };
+    document.head.appendChild(script);
+  });
+  return leafletLoading;
+}
+
+function openPlaceMapScreen(place) {
+  const name = placeDisplayName(place);
+  const origin = placeCoords(place);
+  const hasCoord = !!origin;
+  const desc = Array.isArray(place.description) ? place.description.join(' ') : (place.description || '');
+  const refs = Array.isArray(place.references) ? place.references : [];
+  const shown = refs.slice(0, 40);
+  const extra = refs.length > 40 ? ' +' + (refs.length - 40) + ' more' : '';
+  const atlasQ = encodeURIComponent(name);
+  const mapOverlay = showOverlay(`
+    <div class="places-fs">
+      <div class="places-fs-bar">
+        <h2 class="places-fs-title" id="places-fs-title">${escapeHtml(name)}</h2>
+        <button type="button" class="places-fs-close" id="places-fs-close">Close</button>
+      </div>
+      <div class="places-fs-map-wrap">
+        <div id="places-fs-map" class="places-fs-map">${hasCoord ? '' : '<p class="theme-note" style="padding:1rem">No coordinates for this place.</p>'}</div>
+        ${hasCoord ? `<div class="places-compass" aria-hidden="true">
+          <span class="places-compass-n">N</span>
+          <span class="places-compass-e">E</span>
+          <span class="places-compass-s">S</span>
+          <span class="places-compass-w">W</span>
+          <span class="places-compass-needle"></span>
+        </div>` : ''}
+      </div>
+      <div class="places-fs-dist" id="places-fs-dist" hidden></div>
+      <div class="places-fs-dock">
+        <button type="button" class="places-fs-notes-btn" id="places-fs-notes-btn">Notes</button>
+        <button type="button" class="places-fs-add-btn" id="places-fs-add-btn"${hasCoord ? '' : ' disabled'}>Add place</button>
+        <button type="button" class="places-fs-add-btn" id="places-fs-pic-btn">Chapter picture</button>
+        <button type="button" class="places-fs-close" id="places-fs-close-2">Close</button>
+      </div>
+      <div class="places-fs-add" id="places-fs-add" hidden>
+        <p class="theme-step">Add a place</p>
+        <div class="places-search-row">
+          <input type="search" id="places-fs-q" class="places-q" placeholder="Type a name…" autocomplete="off">
+          <button type="button" id="places-fs-go">Search</button>
+        </div>
+        <div id="places-fs-hits"></div>
+        <div id="places-fs-onmap"></div>
+      </div>
+      <div class="places-fs-notes" id="places-fs-notes" hidden>
+        <p class="theme-note">${escapeHtml(place.featureType || 'Place')}${hasCoord ? ' · ' + origin.lat.toFixed(4) + ', ' + origin.lon.toFixed(4) : ''}</p>
+        ${desc ? `<p class="research-note places-fs-desc">${escapeHtml(desc)}</p>` : '<p class="theme-note">No footnote text in Theographic for this place.</p>'}
+        ${shown.length ? `<p class="theme-step">Verses</p><p class="research-note">${shown.map(formatPlaceRef).map(escapeHtml).join('; ')}${escapeHtml(extra)}</p>` : ''}
+        <p class="places-links">
+          ${hasCoord ? `<a href="https://www.openstreetmap.org/?mlat=${origin.lat}&amp;mlon=${origin.lon}#map=10/${origin.lat}/${origin.lon}" target="_blank" rel="noopener">OpenStreetMap</a> · ` : ''}
+          <a href="https://www.openbible.info/geo/?q=${atlasQ}" target="_blank" rel="noopener">OpenBible atlas</a>
+        </p>
+      </div>
+    </div>
+  `);
+  mapOverlay.classList.add('places-fs-overlay');
+  function closeMap() { closeOverlay(mapOverlay); }
+  mapOverlay.querySelectorAll('.places-fs-close').forEach((btn) => { btn.onclick = closeMap; });
+  const notesBtn = $('#places-fs-notes-btn', mapOverlay);
+  const notesEl = $('#places-fs-notes', mapOverlay);
+  const addBtn = $('#places-fs-add-btn', mapOverlay);
+  const addEl = $('#places-fs-add', mapOverlay);
+  const distEl = $('#places-fs-dist', mapOverlay);
+  const titleEl = $('#places-fs-title', mapOverlay);
+  const qEl = $('#places-fs-q', mapOverlay);
+  const hitsEl = $('#places-fs-hits', mapOverlay);
+  const onMapEl = $('#places-fs-onmap', mapOverlay);
+
+  function setPanel(which) {
+    if (notesEl) {
+      if (which === 'notes') notesEl.removeAttribute('hidden');
+      else notesEl.setAttribute('hidden', '');
+    }
+    if (addEl) {
+      if (which === 'add') addEl.removeAttribute('hidden');
+      else addEl.setAttribute('hidden', '');
+    }
+    if (notesBtn) notesBtn.textContent = which === 'notes' ? 'Hide notes' : 'Notes';
+    if (addBtn) addBtn.textContent = which === 'add' ? 'Hide add' : 'Add place';
+    if (which === 'add' && qEl) setTimeout(() => qEl.focus(), 50);
+  }
+  if (notesBtn) notesBtn.onclick = () => setPanel(notesEl && notesEl.hasAttribute('hidden') ? 'notes' : null);
+  if (addBtn) addBtn.onclick = () => setPanel(addEl && addEl.hasAttribute('hidden') ? 'add' : null);
+  const picBtn = $('#places-fs-pic-btn', mapOverlay);
+  if (picBtn) {
+    if (!chapterPicture()) picBtn.setAttribute('hidden', '');
+    else picBtn.onclick = () => openChapterPicture();
+  }
+
+  if (!hasCoord) return;
+
+  const extras = [];
+  let mapObj = null;
+  let lineLayer = null;
+  const MAX_EXTRAS = 5;
+
+  function originId() {
+    return String(place.id || name);
+  }
+
+  function refreshChrome() {
+    if (titleEl) {
+      titleEl.textContent = extras.length
+        ? name + ' + ' + extras.length
+        : name;
+    }
+    if (onMapEl) {
+      if (!extras.length) {
+        onMapEl.innerHTML = `<p class="theme-note">On map: ${escapeHtml(name)} (gold). Search, then tap a result.</p>`;
+      } else {
+        onMapEl.innerHTML = extras.map((ex, i) => {
+          const miles = haversineMiles(origin, ex.coord);
+          return `<div class="places-fs-onitem">
+            <span>${escapeHtml(ex.name)} · ${formatMilesKm(miles)}</span>
+            <button type="button" class="places-fs-remove" data-i="${i}">Remove</button>
+          </div>`;
+        }).join('');
+        onMapEl.querySelectorAll('.places-fs-remove').forEach((btn) => {
+          btn.onclick = () => removeExtra(Number(btn.dataset.i));
+        });
+      }
+    }
+    if (distEl) {
+      if (!extras.length) {
+        distEl.setAttribute('hidden', '');
+        distEl.textContent = '';
+      } else {
+        distEl.removeAttribute('hidden');
+        distEl.innerHTML = extras.map((ex) => {
+          const miles = haversineMiles(origin, ex.coord);
+          return `<div>${escapeHtml(name)} → ${escapeHtml(ex.name)}: ${formatMilesKm(miles)} · ${walkEstimate(miles)}</div>`;
+        }).join('');
+      }
+    }
+  }
+
+  function fitAll() {
+    if (!mapObj || !window.L) return;
+    const pts = [[origin.lat, origin.lon]].concat(extras.map((ex) => [ex.coord.lat, ex.coord.lon]));
+    if (pts.length === 1) mapObj.setView(pts[0], 11);
+    else mapObj.fitBounds(pts, { padding: [48, 48], maxZoom: 12 });
+  }
+
+  function redrawLines() {
+    if (!mapObj || !window.L) return;
+    if (lineLayer) {
+      mapObj.removeLayer(lineLayer);
+      lineLayer = null;
+    }
+    if (!extras.length) return;
+    lineLayer = window.L.layerGroup();
+    extras.forEach((ex) => {
+      window.L.polyline(
+        [[origin.lat, origin.lon], [ex.coord.lat, ex.coord.lon]],
+        { color: '#2a6f97', weight: 3, opacity: 0.85 }
+      ).addTo(lineLayer);
+    });
+    lineLayer.addTo(mapObj);
+  }
+
+  function addMarker(L, coord, label, gold) {
+    const marker = L.circleMarker([coord.lat, coord.lon], {
+      radius: gold ? 12 : 10,
+      color: gold ? '#8a6d12' : '#1d4f70',
+      weight: 3,
+      fillColor: gold ? '#c9a227' : '#4a9fd8',
+      fillOpacity: 1
+    }).addTo(mapObj);
+    marker.bindTooltip(label, {
+      permanent: true,
+      direction: 'right',
+      offset: [14, 0],
+      className: gold ? 'place-en-label' : 'place-en-label place-en-label-alt',
+      opacity: 1
+    });
+    if (gold) marker.on('click', () => setPanel('notes'));
+    return marker;
+  }
+
+  function removeExtra(i) {
+    const ex = extras[i];
+    if (!ex) return;
+    if (ex.marker && mapObj) mapObj.removeLayer(ex.marker);
+    extras.splice(i, 1);
+    redrawLines();
+    refreshChrome();
+    fitAll();
+  }
+
+  async function addById(placeId, fallbackName) {
+    if (String(placeId) === originId()) return;
+    if (extras.some((ex) => String(ex.id) === String(placeId))) return;
+    if (extras.length >= MAX_EXTRAS) {
+      if (hitsEl) hitsEl.innerHTML = `<p class="theme-note">Five added places is the limit. Remove one first.</p>`;
+      return;
+    }
+    if (hitsEl) hitsEl.innerHTML = `<p class="theme-note">Adding ${escapeHtml(fallbackName || placeId)}…</p>`;
+    try {
+      const data = await theoFetchJson(THEO_API + '/places/' + encodeURIComponent(placeId) + '.json');
+      const p = data.place || {};
+      const coord = placeCoords(p);
+      const label = placeDisplayName(p) || fallbackName || placeId;
+      if (!coord) {
+        if (hitsEl) hitsEl.innerHTML = `<p class="theme-note">${escapeHtml(label)} has no coordinates.</p>`;
+        return;
+      }
+      const marker = addMarker(window.L, coord, label, false);
+      extras.push({ id: p.id || placeId, name: label, coord, marker });
+      redrawLines();
+      refreshChrome();
+      fitAll();
+      if (hitsEl) hitsEl.innerHTML = '';
+      if (qEl) qEl.value = '';
+    } catch (err) {
+      if (hitsEl) hitsEl.innerHTML = `<p class="theme-note">Could not load that place.</p>`;
+    }
+  }
+
+  async function runAddSearch() {
+    const q = (qEl && qEl.value) || '';
+    if (String(q).trim().length < 2) {
+      if (hitsEl) hitsEl.innerHTML = `<p class="theme-note">Type at least two letters.</p>`;
+      return;
+    }
+    if (hitsEl) hitsEl.innerHTML = `<p class="theme-note">Searching…</p>`;
+    try {
+      const all = await loadTheoPlacesIndex();
+      const hits = searchTheoPlaces(all, q);
+      if (!hits.length) {
+        hitsEl.innerHTML = `<p class="theme-note">No place name matched.</p>`;
+        return;
+      }
+      hitsEl.innerHTML = hits.map((p) => {
+        const label = p.kjvName || p.name || p.id;
+        return `<button type="button" class="place-hit" data-id="${escapeHtml(p.id)}" data-name="${escapeHtml(p.name || '')}">
+          <strong>${escapeHtml(label)}</strong>
+          <span>${escapeHtml(p.featureType || '')}</span>
+        </button>`;
+      }).join('');
+      hitsEl.querySelectorAll('.place-hit').forEach((btn) => {
+        btn.onclick = () => addById(btn.dataset.id, btn.dataset.name);
+      });
+    } catch (err) {
+      hitsEl.innerHTML = `<p class="theme-note">Search needs internet the first time (places index).</p>`;
+    }
+  }
+
+  const goBtn = $('#places-fs-go', mapOverlay);
+  if (goBtn) goBtn.onclick = runAddSearch;
+  if (qEl) {
+    qEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        runAddSearch();
+      }
+    });
+  }
+  refreshChrome();
+
+  ensureLeaflet().then((L) => {
+    const el = $('#places-fs-map', mapOverlay);
+    if (!el || !L) return;
+    mapObj = L.map(el, { zoomControl: true, attributionControl: true }).setView([origin.lat, origin.lon], 11);
+    L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}', {
+      maxZoom: 19,
+      attribution: 'Tiles &copy; Esri'
+    }).addTo(mapObj);
+    addMarker(L, origin, name, true);
+    const size = () => mapObj && mapObj.invalidateSize();
+    setTimeout(size, 50);
+    setTimeout(size, 250);
+    window.addEventListener('resize', size);
+  }).catch(() => {
+    const el = $('#places-fs-map', mapOverlay);
+    if (el) {
+      el.innerHTML = `<iframe class="places-map places-map-fallback" title="Map of ${escapeHtml(name)}" src="${osmEmbedSrc(origin.lat, origin.lon)}"></iframe>`;
+    }
+    if (addBtn) addBtn.disabled = true;
+  });
+}
 
 // ---------- Password gate (client-side only) ----------
 const APP_PASSWORD = 'KJV-Study-Private';
@@ -71,6 +677,8 @@ let currentBookId = null;
 let currentChapter = 1;
 let settings = { fontSize: 1.35, lineHeight: 1.75, highContrast: false };
 let navStack = []; // origin stack for Search + Cross-ref back navigation
+let reopenResearchTheme = false; // after a Theme verse hop, Back reopens Theme
+let reopenResearchPlaces = false; // Tools → Places opens the chapter place list
 /** Last Search overlay session (query + which list you were in). Memory + sessionStorage only. */
 let searchSession = {
   query: '',
@@ -92,6 +700,18 @@ try {
 } catch (_) {}
 /** In-memory verse-number suggestions. Not saved until Keep. */
 let verseSuggestPreview = null; // { key, items: [{start,end,colorId,reason,keep}] }
+/** One reading Anchor. Search / Books / hops do not move it. localStorage only. */
+let readingAnchor = null; // { bookId, chapter, verse, verseKey, scrollTop, label }
+let previousAnchor = null;
+let anchorUndoTimer = null;
+const ANCHOR_STORE_KEY = 'kjv-reading-anchor';
+try {
+  const rawA = localStorage.getItem(ANCHOR_STORE_KEY);
+  if (rawA) {
+    const parsed = JSON.parse(rawA);
+    if (parsed && parsed.bookId && parsed.chapter) readingAnchor = parsed;
+  }
+} catch (_) {}
 
 // ---------- DOM helpers ----------
 const $ = (sel, el = document) => el.querySelector(sel);
@@ -110,6 +730,28 @@ function showOverlay(html, { center = false } = {}) {
 
 function closeOverlay(overlay) {
   if (overlay && overlay.parentNode) overlay.parentNode.removeChild(overlay);
+}
+
+function showAppStatus(message, kind) {
+  let el = document.getElementById('app-status-toast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'app-status-toast';
+    el.className = 'app-status-toast';
+    document.body.appendChild(el);
+  }
+  el.classList.remove('ok', 'fail');
+  if (kind === 'ok' || kind === 'fail') el.classList.add(kind);
+  el.textContent = String(message || '');
+  el.hidden = false;
+  clearTimeout(showAppStatus._timer);
+  showAppStatus._timer = setTimeout(() => { el.hidden = true; }, 3400);
+}
+
+let openVerseToolKeys = new Set();
+
+function missingBundledBooks() {
+  return bible.missingTestamentBooks(books, 'OT').concat(bible.missingTestamentBooks(books, 'NT'));
 }
 
 function applySettings() {
@@ -137,7 +779,7 @@ async function init() {
       });
 
       // updateViaCache:'none' + version query force iOS/Safari to re-fetch sw.js
-      const reg = await navigator.serviceWorker.register('./sw.js?v=6.38.0', {
+      const reg = await navigator.serviceWorker.register('./sw.js?v=' + APP_VERSION, {
         updateViaCache: 'none'
       });
       if (reg.waiting) {
@@ -195,6 +837,7 @@ function renderShell() {
         <button type="button" id="btn-colors" title="Color Index">Colors</button>
         <button type="button" id="btn-review" title="Review by color">Review</button>
         <button type="button" id="btn-help" title="Help">Help</button>
+        <button type="button" id="btn-summary" title="Chapter summary">Summary</button>
         <button type="button" id="btn-dict" title="Dictionary">Dict</button>
         <button type="button" id="btn-research" title="Commentary / Research">Research</button>
         <button type="button" id="btn-context" title="Book / Chapter Context">Context</button>
@@ -202,9 +845,17 @@ function renderShell() {
         <button type="button" id="btn-prev-ch" aria-label="Previous chapter">◀</button>
         <button type="button" id="btn-next-ch" aria-label="Next chapter">▶</button>
       </div>
-      <div class="version-bar">v6.38.0</div>
+      <div class="version-bar">v${APP_VERSION}</div>
+      <div class="anchor-bar" id="anchor-bar">
+        <button type="button" id="btn-go-anchor" title="Return to Anchor">Anchor</button>
+        <span id="anchor-label">Not set</span>
+        <button type="button" id="btn-set-anchor" title="Set Anchor to the verse on screen">Set Anchor here</button>
+        <button type="button" id="btn-undo-anchor" hidden>Undo</button>
+      </div>
     </div>
     <button type="button" id="chrome-reveal" class="chrome-reveal" aria-label="Show controls" hidden>☰ Controls</button>
+    <button type="button" id="summary-chip" class="summary-chip" hidden title="Open minimized summary">Summary</button>
+    <button type="button" id="anchor-chip" class="anchor-chip" hidden title="Return to Anchor">Anchor</button>
     <button type="button" id="nav-back" class="nav-back" aria-label="Back to previous verse" hidden>← Back</button>
     <div id="chain-read-bar" class="chain-read-bar" hidden>
       <button type="button" id="chain-bar-list">List</button>
@@ -238,8 +889,21 @@ function renderShell() {
   $('#btn-context').onclick = () => openContext();
   $('#btn-prev-ch').onclick = () => changeChapter(-1);
   $('#btn-next-ch').onclick = () => changeChapter(1);
-  $('#chrome-reveal').onclick = () => showChrome();
+  bindChromeReveal();
   $('#nav-back').onclick = () => goNavBack();
+  const goA = document.getElementById('btn-go-anchor');
+  const setA = document.getElementById('btn-set-anchor');
+  const undoA = document.getElementById('btn-undo-anchor');
+  const chipA = document.getElementById('anchor-chip');
+  if (goA) goA.onclick = () => goAnchor();
+  if (setA) setA.onclick = () => setAnchorHere();
+  if (undoA) undoA.onclick = () => undoAnchor();
+  if (chipA) chipA.onclick = () => goAnchor();
+  const sumChip = document.getElementById('summary-chip');
+  if (sumChip) sumChip.onclick = () => reopenMinimizedSummary();
+  const sumBtn = document.getElementById('btn-summary');
+  if (sumBtn) sumBtn.onclick = () => openChapterSummary();
+  updateAnchorUI();
   const listBtn = document.getElementById('chain-bar-list');
   const nextBtn = document.getElementById('chain-bar-next');
   const xBtn = document.getElementById('chain-bar-x');
@@ -255,6 +919,17 @@ function renderShell() {
 
 let chromeHidden = false;
 let lastScrollTop = 0;
+let chromeHidePaused = false;
+let chromeHidePauseTimer = null;
+
+function pauseChromeHide(ms) {
+  chromeHidePaused = true;
+  if (chromeHidePauseTimer) clearTimeout(chromeHidePauseTimer);
+  chromeHidePauseTimer = setTimeout(() => {
+    chromeHidePaused = false;
+    chromeHidePauseTimer = null;
+  }, ms);
+}
 
 function showChrome() {
   const chrome = document.getElementById('chrome');
@@ -264,6 +939,21 @@ function showChrome() {
   document.body.classList.remove('chrome-is-hidden');
   if (reveal) reveal.hidden = true;
   chromeHidden = false;
+  updateAnchorUI();
+}
+
+/** First tap at chapter end was eaten by scroll-stop, or a padding shift re-hid Controls. */
+function bindChromeReveal() {
+  const reveal = document.getElementById('chrome-reveal');
+  if (!reveal || reveal._revealBound) return;
+  reveal._revealBound = true;
+  const open = (e) => {
+    if (e && e.cancelable) e.preventDefault();
+    pauseChromeHide(800);
+    showChrome();
+  };
+  reveal.addEventListener('pointerdown', open);
+  reveal.addEventListener('click', open);
 }
 
 function hideChrome() {
@@ -276,17 +966,28 @@ function hideChrome() {
   document.body.classList.add('chrome-is-hidden');
   if (reveal) reveal.hidden = false;
   chromeHidden = true;
+  updateAnchorUI();
 }
 
 
 async function goNavBack() {
   if (!navStack.length) return;
   const prev = navStack.pop();
+  const reopenTheme = !!prev.reopenTheme;
+  const reopenXrefKey = prev.reopenXref && prev.verseKey ? prev.verseKey : null;
   updateNavBackButton();
   await renderChapter(prev.bookId, prev.chapter, {
     scrollToKey: prev.verseKey || null,
     preserveScroll: prev.scrollTop
   });
+  if (reopenXrefKey) {
+    await openCrossRefs(reopenXrefKey);
+    return;
+  }
+  if (reopenTheme) {
+    reopenResearchTheme = true;
+    openResearch();
+  }
 }
 
 function updateNavBackButton() {
@@ -300,6 +1001,133 @@ function updateNavBackButton() {
   } else {
     btn.hidden = true;
   }
+}
+
+function persistAnchor() {
+  try {
+    if (readingAnchor) localStorage.setItem(ANCHOR_STORE_KEY, JSON.stringify(readingAnchor));
+    else localStorage.removeItem(ANCHOR_STORE_KEY);
+  } catch (_) {}
+}
+
+function formatAnchorShort(a) {
+  if (!a) return 'Not set';
+  if (a.label) return a.label;
+  const book = books.find((b) => b.id === a.bookId);
+  const name = book ? book.name : a.bookId;
+  return name + ' ' + a.chapter + ':' + (a.verse || 1);
+}
+
+function currentSeatForAnchor() {
+  const key = getNearestVerseKey();
+  let bookId = currentBookId;
+  let chapter = currentChapter;
+  let verse = 1;
+  if (key) {
+    const parsed = bible.parseKey(key);
+    bookId = parsed.bookId || bookId;
+    chapter = parsed.chapter || chapter;
+    verse = parsed.verse || 1;
+  }
+  if (!bookId) return null;
+  const book = books.find((b) => b.id === bookId);
+  const name = book ? book.name : bookId;
+  const main = document.getElementById('main');
+  return {
+    bookId,
+    chapter,
+    verse,
+    verseKey: bible.verseKey(bookId, chapter, verse),
+    scrollTop: main ? main.scrollTop : 0,
+    label: name + ' ' + chapter + ':' + verse
+  };
+}
+
+function updateAnchorUI() {
+  const bar = document.getElementById('anchor-bar');
+  const labelEl = document.getElementById('anchor-label');
+  const goBtn = document.getElementById('btn-go-anchor');
+  const chip = document.getElementById('anchor-chip');
+  const undoBtn = document.getElementById('btn-undo-anchor');
+  const text = formatAnchorShort(readingAnchor);
+  if (bar) bar.classList.toggle('is-unset', !readingAnchor);
+  if (labelEl) labelEl.textContent = readingAnchor ? text : 'Set a seat for this session';
+  if (goBtn) {
+    goBtn.disabled = !readingAnchor;
+    goBtn.hidden = !readingAnchor;
+    goBtn.setAttribute('aria-label', readingAnchor ? ('Go to Anchor ' + text) : 'Anchor not set');
+  }
+  if (chip) {
+    chip.hidden = !chromeHidden || !readingAnchor;
+    chip.textContent = readingAnchor ? ('Anchor · ' + text) : 'Anchor';
+    chip.disabled = !readingAnchor;
+  }
+  if (undoBtn) undoBtn.hidden = !previousAnchor;
+}
+
+async function goAnchor() {
+  if (!readingAnchor || !readingAnchor.bookId) return;
+  if (!books.find((b) => b.id === readingAnchor.bookId)) {
+    showAppStatus('Anchor book is not loaded on this device.', 'fail');
+    return;
+  }
+  const key = readingAnchor.verseKey || bible.verseKey(readingAnchor.bookId, readingAnchor.chapter, readingAnchor.verse || 1);
+  await renderChapter(readingAnchor.bookId, readingAnchor.chapter, {
+    scrollToKey: key,
+    preserveScroll: readingAnchor.scrollTop
+  });
+  setTimeout(() => {
+    const t = document.getElementById('v-' + key.replace(/\./g, '-'));
+    if (t) {
+      t.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      t.style.outline = '2px solid var(--accent)';
+      setTimeout(() => { t.style.outline = ''; }, 2500);
+    }
+  }, 80);
+}
+
+function commitAnchor(seat) {
+  if (!seat) return;
+  previousAnchor = readingAnchor ? { ...readingAnchor } : null;
+  readingAnchor = seat;
+  persistAnchor();
+  if (anchorUndoTimer) clearTimeout(anchorUndoTimer);
+  anchorUndoTimer = setTimeout(() => {
+    previousAnchor = null;
+    updateAnchorUI();
+  }, 8000);
+  updateAnchorUI();
+}
+
+function setAnchorHere() {
+  commitAnchor(currentSeatForAnchor());
+}
+
+/** Tools path: this verse, not the verse nearest the top of the screen. */
+function setAnchorFromVerse(key) {
+  const parsed = bible.parseKey(key);
+  if (!parsed || !parsed.bookId) return;
+  const book = books.find((b) => b.id === parsed.bookId);
+  const name = book ? book.name : parsed.bookId;
+  const main = document.getElementById('main');
+  commitAnchor({
+    bookId: parsed.bookId,
+    chapter: parsed.chapter,
+    verse: parsed.verse,
+    verseKey: key,
+    scrollTop: main ? main.scrollTop : 0,
+    label: name + ' ' + parsed.chapter + ':' + parsed.verse
+  });
+  showAppStatus('Anchor set to ' + name + ' ' + parsed.chapter + ':' + parsed.verse, 'ok');
+}
+
+function undoAnchor() {
+  if (!previousAnchor) return;
+  readingAnchor = previousAnchor;
+  previousAnchor = null;
+  if (anchorUndoTimer) clearTimeout(anchorUndoTimer);
+  persistAnchor();
+  updateAnchorUI();
 }
 
 function persistSearchSession() {
@@ -640,6 +1468,299 @@ async function copyText(text) {
   }
 }
 
+
+function blobToPrintUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(String(fr.result || ''));
+    fr.onerror = () => reject(fr.error);
+    fr.readAsDataURL(blob);
+  });
+}
+
+async function printImageUrls(ids) {
+  const urls = [];
+  const list = Array.isArray(ids) ? ids.filter(Boolean) : [];
+  for (const id of list) {
+    try {
+      const rec = await storage.getNoteImage(id);
+      if (rec && rec.blob) urls.push(await blobToPrintUrl(rec.blob));
+      else if (rec && rec.dataUrl) urls.push(rec.dataUrl);
+    } catch (_) {}
+  }
+  return urls;
+}
+
+function studyPagePlain(page) {
+  const lines = [page.title || '', page.kind || ''];
+  (page.blocks || []).forEach((b) => {
+    if (b.heading) lines.push('', b.heading);
+    if (b.body) lines.push(b.body);
+    if (b.images && b.images.length) lines.push('(Image is on the printed page.)');
+  });
+  return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim() + '\n';
+}
+
+function studyPageHtml(page) {
+  const blocks = (page.blocks || []).map((b) => {
+    const head = b.verse
+      ? `<p><strong>${escapeHtml(b.heading)}</strong> ${escapeHtml(b.body || '')}</p>`
+      : `${b.heading ? `<h2>${escapeHtml(b.heading)}</h2>` : ''}${b.body ? `<p>${escapeHtml(b.body)}</p>` : ''}`;
+    const imgs = (b.images || []).map((src) => `<img src="${src}" alt="">`).join('');
+    return head + imgs;
+  }).join('');
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${escapeHtml(page.title || '')}</title>
+<style>
+  body { font-family: Georgia, "Times New Roman", serif; color: #111; margin: 0.7in; }
+  h1 { font-size: 18pt; font-weight: 700; margin: 0 0 0.12in; }
+  .kind { font-size: 11pt; font-weight: 400; margin: 0 0 0.28in; }
+  h2 { font-size: 13pt; font-weight: 700; margin: 0.26in 0 0.06in; }
+  p { font-size: 13pt; font-weight: 400; line-height: 1.45; margin: 0 0 0.12in; white-space: pre-wrap; }
+  img { display: block; max-width: 100%; margin: 0.12in 0 0.2in; }
+</style></head><body>
+<h1>${escapeHtml(page.title || '')}</h1>
+<p class="kind">${escapeHtml(page.kind || '')}</p>
+${blocks}
+</body></html>`;
+}
+
+function printStudyPage(page) {
+  const frame = document.createElement('iframe');
+  frame.setAttribute('aria-hidden', 'true');
+  frame.style.position = 'fixed';
+  frame.style.right = '0';
+  frame.style.bottom = '0';
+  frame.style.width = '0';
+  frame.style.height = '0';
+  frame.style.border = '0';
+  document.body.appendChild(frame);
+  const doc = frame.contentDocument || frame.contentWindow.document;
+  doc.open();
+  doc.write(studyPageHtml(page));
+  doc.close();
+  const win = frame.contentWindow;
+  const done = () => {
+    try { win.focus(); win.print(); } catch (_) {}
+    setTimeout(() => { try { frame.remove(); } catch (_) {} }, 1200);
+  };
+  const imgs = Array.from(doc.images || []);
+  if (!imgs.length) {
+    setTimeout(done, 200);
+    return;
+  }
+  let left = imgs.length;
+  const tick = () => { left -= 1; if (left <= 0) done(); };
+  imgs.forEach((img) => {
+    if (img.complete) tick();
+    else { img.onload = tick; img.onerror = tick; }
+  });
+  setTimeout(done, 1500);
+}
+
+async function copyStudyPage(page) {
+  const ok = await copyText(studyPagePlain(page));
+  const extra = (page.blocks || []).some((b) => b.images && b.images.length) ? ' Image stays on the print page.' : '';
+  showAppStatus(ok ? ('Copied.' + extra) : 'Could not copy.', ok ? 'ok' : 'fail');
+}
+
+function summaryBlocksFromAnswers(ref, questions, answers, legacyText) {
+  const blocks = [];
+  if (String(legacyText || '').trim()) blocks.push({ heading: 'Earlier single note', body: legacyText });
+  questions.forEach((q, i) => {
+    blocks.push({ heading: (ref ? ref + ' — ' : '') + q, body: answers[i] || '' });
+  });
+  return blocks;
+}
+
+function openChapterBook() {
+  const book = books.find((b) => b.id === currentBookId);
+  if (!book || !currentChapter) return null;
+  return book;
+}
+
+async function pageChapterText() {
+  const book = openChapterBook();
+  if (!book) return null;
+  const ch = (book.chapters || []).find((c) => Number(c.number) === Number(currentChapter));
+  if (!ch) return null;
+  const title = book.name + ' ' + currentChapter;
+  return {
+    title,
+    kind: 'Chapter text',
+    blocks: (ch.verses || []).map((v) => ({ heading: String(v.number), body: v.text || '', verse: true }))
+  };
+}
+
+async function pageChapterNotes() {
+  const book = openChapterBook();
+  if (!book) return null;
+  const title = book.name + ' ' + currentChapter;
+  const notes = await storage.getAllNotes();
+  const shared = await storage.getAllSharedNotes();
+  const ch = (book.chapters || []).find((c) => Number(c.number) === Number(currentChapter));
+  const verses = ch && ch.verses ? ch.verses : [];
+  const blocks = [];
+  const used = new Set();
+  for (const v of verses) {
+    const key = bible.verseKey(book.id, currentChapter, v.number);
+    const priv = (notes || []).find((n) => n && n.key === key);
+    if (priv && (String(priv.text || '').trim() || (priv.imageIds || []).length)) {
+      blocks.push({
+        heading: title + ':' + v.number,
+        body: priv.text || '',
+        images: await printImageUrls(priv.imageIds)
+      });
+    }
+    const sh = (shared || []).find((n) => n && Array.isArray(n.verseKeys) && n.verseKeys.includes(key));
+    if (sh && sh.id && !used.has(sh.id)) {
+      used.add(sh.id);
+      const refs = sh.verseKeys.map((k) => {
+        const p = bible.parseKey(k);
+        const meta = bible.CANONICAL_BOOKS.find((b) => b.id === p.bookId);
+        return (meta ? meta.name : p.bookId) + ' ' + p.chapter + ':' + p.verse;
+      });
+      blocks.push({
+        heading: 'Shared note — ' + refs.join(', '),
+        body: sh.text || '',
+        images: await printImageUrls(sh.imageIds)
+      });
+    }
+  }
+  if (!blocks.length) blocks.push({ heading: '', body: 'No notes in this chapter.' });
+  return { title, kind: 'Chapter notes', blocks };
+}
+
+async function pageChapterSummary(live) {
+  const book = openChapterBook();
+  const title = live && live.title ? live.title : (book ? (book.name + ' ' + currentChapter) : '');
+  if (!title) return null;
+  let answers = live && live.answers;
+  let legacy = live && live.legacyText;
+  if (!answers) {
+    let list = [];
+    try { list = await storage.getAllSummaryNotes(); } catch (_) { list = []; }
+    const found = list.find((n) => n && n.kind !== 'book' && String(n.title || '').trim().toLowerCase() === title.toLowerCase());
+    answers = found && Array.isArray(found.answers) ? found.answers : [];
+    legacy = found && !Array.isArray(found.answers) ? found.text : (found && found.legacyText);
+    if (!found) answers = [];
+  }
+  return {
+    title,
+    kind: 'Chapter summary',
+    blocks: summaryBlocksFromAnswers(title, SUMMARY_CHAPTER_QS, answers, legacy)
+  };
+}
+
+async function pageBookChapterSummaries(bookName) {
+  const name = bookName || (openChapterBook() && openChapterBook().name) || '';
+  if (!name) return null;
+  const book = books.find((b) => b.name === name) || openChapterBook();
+  let list = [];
+  try { list = await storage.getAllSummaryNotes(); } catch (_) { list = []; }
+  const by = chapterNotesForBook(list, name);
+  let numbers = book ? chapterNumbersForBook(book) : [];
+  if (!numbers.length) numbers = Array.from(by.keys()).sort((a, b) => a - b);
+  const blocks = [];
+  numbers.forEach((n) => {
+    const ref = name + ' ' + n;
+    const note = by.get(n);
+    blocks.push({ heading: ref, body: note ? '' : 'Not written.' });
+    if (note && Array.isArray(note.answers)) {
+      SUMMARY_CHAPTER_QS.forEach((q, i) => {
+        blocks.push({ heading: ref + ' — ' + q, body: note.answers[i] || '' });
+      });
+    } else if (note && String(note.text || '').trim()) {
+      blocks.push({ heading: ref + ' — Earlier single note', body: note.text });
+    }
+  });
+  if (!blocks.length) blocks.push({ heading: '', body: 'No chapter summaries for this book.' });
+  return { title: name, kind: 'Chapter summaries', blocks };
+}
+
+async function pageBookSummary(live) {
+  const book = openChapterBook();
+  const name = (live && live.title) || (book && book.name) || '';
+  if (!name) return null;
+  let answers = live && live.answers;
+  let key = live && live.keyChapter;
+  if (!answers) {
+    let list = [];
+    try { list = await storage.getAllSummaryNotes(); } catch (_) { list = []; }
+    const found = list.find((n) => n && n.kind === 'book' && summaryBookMatch(n.title) && summaryBookMatch(n.title).meta.name === name);
+    answers = found ? bookAnswersFromNote(found) : ['', '', '', '', ''];
+    key = found && found.keyChapter;
+  }
+  const blocks = [];
+  if (key) blocks.push({ heading: 'Key chapter', body: name + ' ' + key });
+  SUMMARY_BOOK_QS.forEach((q, i) => {
+    blocks.push({ heading: name + ' — ' + q, body: (answers && answers[i]) || '' });
+  });
+  return { title: name, kind: 'Book summary', blocks };
+}
+
+async function pageGeneralNote(live) {
+  const title = (live && live.title) || 'Untitled note';
+  const images = await printImageUrls(live && live.imageIds);
+  return {
+    title,
+    kind: 'General note',
+    blocks: [{ heading: '', body: (live && live.text) || '', images }]
+  };
+}
+
+function printCopyRow(printId, copyId) {
+  return `<button type="button" id="${printId}" style="width:100%;margin-top:0.45rem;min-height:52px">Print</button>
+      <button type="button" id="${copyId}" style="width:100%;margin-top:0.45rem;min-height:52px">Copy</button>`;
+}
+
+async function runPrint(pagePromise) {
+  const page = await pagePromise;
+  if (!page) { showAppStatus('Open a chapter first.', 'fail'); return; }
+  printStudyPage(page);
+}
+
+async function runCopy(pagePromise) {
+  const page = await pagePromise;
+  if (!page) { showAppStatus('Open a chapter first.', 'fail'); return; }
+  await copyStudyPage(page);
+}
+
+function openPrintCopyMenu() {
+  const book = openChapterBook();
+  const label = book ? (book.name + ' ' + currentChapter) : 'No chapter open';
+  const overlay = showOverlay(`
+    <div class="panel">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.6rem">
+        <h2 style="margin:0;border:none;padding:0">Print or copy</h2>
+        <button type="button" class="close" style="float:none;min-width:52px;min-height:52px;font-size:1.5rem">×</button>
+      </div>
+      <p style="color:var(--text-dim);margin-top:0">Title, size, and bold are already set. This chapter: ${escapeHtml(label)}.</p>
+      <button type="button" id="pc-text-print" style="width:100%;margin-top:0.45rem;min-height:52px">Print this chapter’s text</button>
+      <button type="button" id="pc-text-copy" style="width:100%;margin-bottom:0.7rem;min-height:48px">Copy this chapter’s text</button>
+      <button type="button" id="pc-notes-print" style="width:100%;min-height:52px">Print this chapter’s notes</button>
+      <button type="button" id="pc-notes-copy" style="width:100%;margin-bottom:0.7rem;min-height:48px">Copy this chapter’s notes</button>
+      <button type="button" id="pc-ch-print" style="width:100%;min-height:52px">Print this chapter’s summary</button>
+      <button type="button" id="pc-ch-copy" style="width:100%;margin-bottom:0.7rem;min-height:48px">Copy this chapter’s summary</button>
+      <button type="button" id="pc-set-print" style="width:100%;min-height:52px">Print this book’s chapter summaries</button>
+      <button type="button" id="pc-set-copy" style="width:100%;margin-bottom:0.7rem;min-height:48px">Copy this book’s chapter summaries</button>
+      <button type="button" id="pc-book-print" style="width:100%;min-height:52px">Print this book’s summary</button>
+      <button type="button" id="pc-book-copy" style="width:100%;min-height:48px">Copy this book’s summary</button>
+    </div>
+  `);
+  $('.close', overlay).onclick = () => closeOverlay(overlay);
+  $('#pc-text-print', overlay).onclick = () => runPrint(pageChapterText());
+  $('#pc-text-copy', overlay).onclick = () => runCopy(pageChapterText());
+  $('#pc-notes-print', overlay).onclick = () => runPrint(pageChapterNotes());
+  $('#pc-notes-copy', overlay).onclick = () => runCopy(pageChapterNotes());
+  $('#pc-ch-print', overlay).onclick = () => runPrint(pageChapterSummary());
+  $('#pc-ch-copy', overlay).onclick = () => runCopy(pageChapterSummary());
+  $('#pc-set-print', overlay).onclick = () => runPrint(pageBookChapterSummaries());
+  $('#pc-set-copy', overlay).onclick = () => runCopy(pageBookChapterSummaries());
+  $('#pc-book-print', overlay).onclick = () => runPrint(pageBookSummary());
+  $('#pc-book-copy', overlay).onclick = () => runCopy(pageBookSummary());
+}
+
+
 function openSaveChainDialog(existing) {
   const isUpdate = !!(existing && existing.id);
   const seedTitle = existing ? (existing.title || '') : '';
@@ -657,6 +1778,7 @@ function openSaveChainDialog(existing) {
       <input id="chain-title" class="search-box" value="${escapeHtml(seedTitle)}" placeholder="Name this chain">
       <label style="display:block;margin:0.7rem 0 0.25rem">Your explanation</label>
       <textarea id="chain-note" class="note-input" placeholder="What this chain shows you">${escapeHtml(seedNote)}</textarea>
+      ${noteImagesMarkup()}
       <div style="display:flex;flex-wrap:wrap;gap:0.45rem;margin-top:0.9rem">
         <button type="button" id="chain-save-go">${isUpdate ? 'Save' : 'Save chain'}</button>
         ${isUpdate ? '<button type="button" id="chain-save-as">Save as new</button>' : ''}
@@ -664,12 +1786,13 @@ function openSaveChainDialog(existing) {
     </div>
   `);
   $('.search-close', overlay).onclick = () => closeOverlay(overlay);
+  const chainImgs = mountNoteImages(overlay, existing && existing.imageIds);
   const go = async (asNew) => {
     const title = ($('#chain-title', overlay).value || '').trim() || 'Untitled chain';
     const note = ($('#chain-note', overlay).value || '').trim();
     const nodes = snapshotTrailNodes();
     if (!nodes.length) {
-      alert('The trail is empty. Add a verse first.');
+      showAppStatus('The trail is empty. Add a verse first.', 'fail');
       return;
     }
     const rec = {
@@ -677,15 +1800,16 @@ function openSaveChainDialog(existing) {
       title,
       note,
       nodes,
+      imageIds: chainImgs.getIds(),
       createdAt: (!asNew && existing && existing.createdAt) ? existing.createdAt : undefined
     };
     try {
       await storage.saveChain(rec);
       closeOverlay(overlay);
-      alert('Saved: ' + title);
+      showAppStatus('Saved: ' + title, 'ok');
       if (currentBookId) await renderChapter(currentBookId, currentChapter, { preserveScroll: true });
     } catch (err) {
-      alert('Could not save the chain.');
+      showAppStatus('Could not save the chain.', 'fail');
     }
   };
   $('#chain-save-go', overlay).onclick = () => go(false);
@@ -809,6 +1933,7 @@ async function openSavedChainReader(id) {
       <div class="chain-reader-foot">
         <button type="button" id="chain-copy">Copy for message</button>
         <button type="button" id="chain-edit">Edit</button>
+        <button type="button" id="chain-compare">Compare hops</button>
         <button type="button" id="chain-del">Delete</button>
       </div>
     </div>
@@ -817,6 +1942,11 @@ async function openSavedChainReader(id) {
   const list = $('#chain-read-list', overlay);
   const expl = chain.note
     ? `<details class="chain-expl-box"><summary>Explanation</summary><p class="chain-expl">${escapeHtml(chain.note)}</p></details>`
+    : '';
+  const imgStrip = (Array.isArray(chain.imageIds) && chain.imageIds.length)
+    ? `<div class="note-thumbs note-thumbs-readonly" id="chain-read-thumbs">${chain.imageIds.map((id) =>
+        `<button type="button" class="note-thumb-open" data-id="${escapeHtml(id)}"><img alt="" data-src-id="${escapeHtml(id)}"></button>`
+      ).join('')}</div>`
     : '';
 
   async function openHop(i) {
@@ -833,9 +1963,9 @@ async function openSavedChainReader(id) {
   }
 
   if (!nodes.length) {
-    list.innerHTML = expl + '<p style="color:var(--text-dim)">This chain has no verses.</p>';
+    list.innerHTML = expl + imgStrip + '<p style="color:var(--text-dim)">This chain has no verses.</p>';
   } else {
-    list.innerHTML = expl + nodes.map((n, i) => `
+    list.innerHTML = expl + imgStrip + nodes.map((n, i) => `
       <button type="button" class="xref-item chain-hop${i === chainRead.index ? ' is-current' : ''}" data-i="${i}">
         <span class="trail-idx">${i + 1}</span>
         ${escapeHtml(n.label || n.key)}
@@ -846,18 +1976,76 @@ async function openSavedChainReader(id) {
       btn.onclick = () => openHop(+btn.dataset.i);
     });
   }
+
+  const thumbsBox = $('#chain-read-thumbs', overlay);
+  if (thumbsBox) {
+    thumbsBox.querySelectorAll('img[data-src-id]').forEach(async (img) => {
+      const url = await noteImageObjectUrl(img.getAttribute('data-src-id'));
+      if (url) img.src = url;
+    });
+    thumbsBox.querySelectorAll('.note-thumb-open').forEach((btn) => {
+      btn.onclick = async () => {
+        const url = await noteImageObjectUrl(btn.dataset.id);
+        openNoteImageViewer(url, chain.title || 'Saved image');
+      };
+    });
+  }
   $('#chain-prev', overlay).onclick = () => openHop(Math.max(0, (chainRead.index || 0) - 1));
   $('#chain-next', overlay).onclick = () => openHop(Math.min(nodes.length - 1, (chainRead.index || 0) + 1));
   $('#chain-copy', overlay).onclick = async () => {
     const ok = await copyText(formatChainLetter(chain));
-    alert(ok ? 'Copied. Paste into Gmail or Messages.' : 'Could not copy.');
+    showAppStatus(ok ? 'Copied. Paste into Gmail or Messages.' : 'Could not copy.', ok ? 'ok' : 'fail');
   };
   $('#chain-edit', overlay).onclick = () => {
     closeOverlay(overlay);
     openChainWorkshop(chain.id);
   };
+  const cmpBtn = $('#chain-compare', overlay);
+  if (cmpBtn) {
+    cmpBtn.onclick = () => {
+      if (nodes.length < 2) {
+        showAppStatus('Need two hops to compare.', 'fail');
+        return;
+      }
+      const opts = nodes.map((n, i) => {
+        const parsed = bible.parseKey(n.key);
+        const meta = bible.CANONICAL_BOOKS.find((b) => b.id === parsed.bookId);
+        const label = (meta ? meta.name : parsed.bookId) + ' ' + parsed.chapter + ':' + parsed.verse;
+        return `<option value="${i}">${i + 1}. ${escapeHtml(label)}</option>`;
+      }).join('');
+      const box = document.createElement('div');
+      box.className = 'chain-compare';
+      box.innerHTML = `<div class="chain-compare-picks">
+          <select id="cmp-a">${opts}</select>
+          <select id="cmp-b">${opts}</select>
+        </div>
+        <div id="cmp-out"></div>`;
+      list.prepend(box);
+      const aSel = $('#cmp-a', box);
+      const bSel = $('#cmp-b', box);
+      if (nodes.length > 1) bSel.value = '1';
+      function paintCompare() {
+        const ia = +aSel.value;
+        const ib = +bSel.value;
+        const a = nodes[ia];
+        const b = nodes[ib];
+        const pa = bible.parseKey(a.key);
+        const pb = bible.parseKey(b.key);
+        const ta = bible.getVerseText(books, pa.bookId, pa.chapter, pa.verse) || '(book not loaded)';
+        const tb = bible.getVerseText(books, pb.bookId, pb.chapter, pb.verse) || '(book not loaded)';
+        $('#cmp-out', box).innerHTML = `<div class="chain-compare-cols">
+          <div><strong>${escapeHtml(aSel.options[aSel.selectedIndex].text)}</strong><p>${escapeHtml(ta)}</p></div>
+          <div><strong>${escapeHtml(bSel.options[bSel.selectedIndex].text)}</strong><p>${escapeHtml(tb)}</p></div>
+        </div>`;
+      }
+      aSel.onchange = paintCompare;
+      bSel.onchange = paintCompare;
+      paintCompare();
+    };
+  }
   $('#chain-del', overlay).onclick = async () => {
     if (!confirm('Delete this saved chain? The verses themselves stay in the Bible.')) return;
+    try { await storage.deleteNoteImages(chain.imageIds || []); } catch (_) {}
     await storage.deleteChain(chain.id);
     if (chainRead.id === chain.id) {
       chainRead = { id: null, index: 0, title: '' };
@@ -886,6 +2074,7 @@ async function openChainWorkshop(id) {
       <input id="chain-title" class="search-box" value="${escapeHtml(chain.title || '')}" placeholder="Name this chain">
       <label style="display:block;margin:0.7rem 0 0.25rem">Your explanation</label>
       <textarea id="chain-note" class="note-input">${escapeHtml(chain.note || '')}</textarea>
+      ${noteImagesMarkup()}
       <p style="margin:0.8rem 0 0.35rem;font-weight:700">Hops</p>
       <div id="ws-hops"></div>
       <div class="ws-add-row">
@@ -901,6 +2090,7 @@ async function openChainWorkshop(id) {
     </div>
   `);
   $('.search-close', overlay).onclick = () => closeOverlay(overlay);
+  const wsImgs = mountNoteImages(overlay, chain.imageIds);
   const hopsEl = $('#ws-hops', overlay);
   const msg = $('#ws-msg', overlay);
   function setMsg(s) { if (msg) msg.textContent = s || ''; }
@@ -950,6 +2140,7 @@ async function openChainWorkshop(id) {
   $('#chain-save-meta', overlay).onclick = async () => {
     chain.title = ($('#chain-title', overlay).value || '').trim() || 'Untitled chain';
     chain.note = ($('#chain-note', overlay).value || '').trim();
+    chain.imageIds = wsImgs.getIds();
     await storage.saveChain(chain);
     setOpenChain(chain);
     closeOverlay(overlay);
@@ -972,16 +2163,18 @@ function openStartChainFromVerse(key) {
       <input id="chain-title" class="search-box" value="" placeholder="Name this chain">
       <label style="display:block;margin:0.7rem 0 0.25rem">Your explanation</label>
       <textarea id="chain-note" class="note-input" placeholder="What this chain shows you"></textarea>
+      ${noteImagesMarkup()}
       <div style="margin-top:0.9rem"><button type="button" id="chain-start-go">Save chain</button></div>
     </div>
   `);
   $('.search-close', overlay).onclick = () => closeOverlay(overlay);
+  const startImgs = mountNoteImages(overlay, []);
   $('#chain-start-go', overlay).onclick = async () => {
     const title = ($('#chain-title', overlay).value || '').trim() || 'Untitled chain';
     const note = ($('#chain-note', overlay).value || '').trim();
     const node = makeHop(key, 'start');
     try {
-      const saved = await storage.saveChain({ title, note, nodes: [node] });
+      const saved = await storage.saveChain({ title, note, nodes: [node], imageIds: startImgs.getIds() });
       setOpenChain(saved, 0);
       closeOverlay(overlay);
       if (currentBookId) await renderChapter(currentBookId, currentChapter, { preserveScroll: true });
@@ -1129,11 +2322,12 @@ function installChromeAutoHide() {
   main._chromeBound = true;
   lastScrollTop = main.scrollTop || 0;
 
-  // ANY scroll (up or down) hides controls. Only the Controls button shows them.
+  // Reading scroll hides controls. Chapter arrows do not — they pause hide.
   main.addEventListener('scroll', () => {
     const st = main.scrollTop;
     const delta = Math.abs(st - lastScrollTop);
     lastScrollTop = st;
+    if (chromeHidePaused) return;
     if (delta < 4) return; // ignore tiny jitter
     if (!chromeHidden) hideChrome();
   }, { passive: true });
@@ -1162,10 +2356,15 @@ async function changeChapter(dir) {
   if (ch > total) {
     return;
   }
+  // Chapter arrows live in Controls. Keep the panel open so Set Anchor
+  // can be used on the new chapter without reopening Controls.
+  pauseChromeHide(600);
   currentChapter = ch;
   await renderChapter(currentBookId, currentChapter);
   await storage.saveLastPosition({ bookId: currentBookId, chapter: currentChapter });
   updateChapterButtons();
+  showChrome();
+  pauseChromeHide(600);
 }
 
 function updateChapterButtons() {
@@ -1249,11 +2448,20 @@ function buildColoredHtml(text, ranges, enableTap = false, markedStarts = null, 
         const isMarked = marked.has(absStart);
         const markCls = isMarked ? ' marked' : '';
         let preview = null;
+        let dropped = null;
         if (previewItems && previewItems.length) {
           preview = previewItems.find(it => it.keep && absStart >= it.start && absStart < it.end) || null;
+          if (!preview) dropped = previewItems.find(it => !it.keep && absStart >= it.start && absStart < it.end) || null;
         }
-        const previewCls = preview ? ` tap-suggest tap-suggest-${preview.colorId}` : '';
-        const previewTitle = preview ? ` title="${escapeHtml(preview.reason)}"` : '';
+        const selected = !!(preview && colorSession && colorSession.mode === "suggest" && colorSession.selectedStart === preview.start);
+        const previewMeta = preview ? analyze.getColorMeta(preview.colorId) : null;
+        const previewCls = preview
+          ? ` tap-suggest tap-suggest-${preview.colorId}${selected ? " tap-suggest-on" : ""}`
+          : (dropped ? " tap-suggest-off" : "");
+        const previewTitle = preview
+          ? ` title="${escapeHtml(preview.reason)}"`
+          : (dropped ? ' title="Dropped. Tap to bring it back."' : "");
+        const suggestVar = previewMeta && previewMeta.hex ? `;--suggest-bg:${previewMeta.hex}` : "";
         if (col) {
           const meta = analyze.getColorMeta(col);
           const bg = (meta && meta.hex) ? meta.hex : "#666666";
@@ -1262,9 +2470,9 @@ function buildColoredHtml(text, ranges, enableTap = false, markedStarts = null, 
           const outlineStyle = isMarked
             ? `;--tap-outline:${analyze.outlineColorForHighlight(bg)}`
             : '';
-          html += `<span class="hl tap-word${markCls}${previewCls}" data-color="${col}" data-word="${esc}" data-start="${absStart}"${previewTitle} style="background-color:${bg};color:${fg};-webkit-text-fill-color:${fg}${outlineStyle}">${esc}</span>`;
+          html += `<span class="hl tap-word${markCls}${previewCls}" data-color="${col}" data-word="${esc}" data-start="${absStart}"${previewTitle} style="background-color:${bg};color:${fg};-webkit-text-fill-color:${fg}${outlineStyle}${suggestVar}">${esc}</span>`;
         } else {
-          html += `<span class="tap-word${markCls}${previewCls}" data-word="${esc}" data-start="${absStart}"${previewTitle}>${esc}</span>`;
+          html += `<span class="tap-word${markCls}${previewCls}" data-word="${esc}" data-start="${absStart}"${previewTitle}${suggestVar ? ` style="${suggestVar.slice(1)}"` : ""}>${esc}</span>`;
         }
         last = m.index + word.length;
       }
@@ -1296,6 +2504,7 @@ function uniqueColors(ranges) {
 
 
 let pendingSelection = null; // { key, start, end, text } — never cleared by a failed capture
+let colorSession = null; // { key, sense } — tray stays open across groups. Step 1 only.
 
 
 /**
@@ -1483,11 +2692,12 @@ function installSelectionWatchers(main) {
       node = node.parentNode;
     }
   };
-  main.addEventListener("mouseup", save);
-  main.addEventListener("touchend", save, { passive: true });
+  const saveAndLabel = () => { save(); refreshColorTrayLabel(); };
+  main.addEventListener("mouseup", saveAndLabel);
+  main.addEventListener("touchend", saveAndLabel, { passive: true });
   document.addEventListener("selectionchange", () => {
     clearTimeout(installSelectionWatchers._t);
-    installSelectionWatchers._t = setTimeout(save, 30);
+    installSelectionWatchers._t = setTimeout(saveAndLabel, 30);
   });
 }
 
@@ -1499,19 +2709,38 @@ async function renderChapter(bookId, chapterNum, opts = {}) {
 
   currentBookId = bookId;
   currentChapter = chapterNum;
-  const isSample = book.translation !== 'WEB' && book.id === 'gen' && (!book.chapters || book.chapters.length <= 2);
+  const isSample = bible.isSampleBook(book);
   $('#header-title').textContent = isSample
     ? `${book.name} ${chapterNum} (KJV sample)`
-    : `${book.name} ${chapterNum}${book.translation ? ' (' + book.translation + ')' : ''}`;
+    : `${book.name} ${chapterNum}`;
 
   const main = $('#main');
+  const missingBooks = missingBundledBooks();
+  const hideLoadBanner = (() => {
+    try { return localStorage.getItem('kjv-dismiss-load-banner') === 'yes'; } catch (_) { return false; }
+  })();
+  const kjvFlags = precision.checkBundledKjv(books);
+  const kjvHere = kjvFlags.filter((f) => f.bookId === bookId);
+  const kjvBanner = kjvHere.length
+    ? `<div class="kjv-flag-banner">This book’s wording does not match bundled KJV (${escapeHtml(kjvHere.map((f) => f.label).join(', '))}). Color rules still run on the text that is loaded.</div>`
+    : '';
+  const loadBanner = (!hideLoadBanner && missingBooks.length)
+    ? `<div id="load-kjv-banner" class="load-kjv-banner">
+        <p>Full public-domain KJV is bundled with this app. ${missingBooks.length} book${missingBooks.length === 1 ? '' : 's'} not loaded yet.</p>
+        <div class="load-kjv-actions">
+          <button type="button" id="btn-load-missing-kjv">Load missing books</button>
+          <button type="button" id="btn-dismiss-load-kjv" class="quiet">Not now</button>
+        </div>
+      </div>`
+    : '';
   main.innerHTML = `
     <div class="chapter-header">${book.name} ${chapterNum}</div>
-    <div id="xref-load-bar" style="padding:0.7rem 0.9rem;margin-bottom:0.5rem;background:var(--panel,#16213e);border-radius:10px">
-      <div id="xref-load-status" style="font-size:1.05em;line-height:1.45;margin-bottom:0.55rem;color:var(--text-dim)">Checking…</div>
-      <button type="button" id="btn-load-book-xrefs" style="min-height:52px;padding:0.6rem 1.1rem;font-weight:700;width:100%">
-        Load Cross-References for ${book.name}
-      </button>
+    ${kjvBanner}
+    ${loadBanner}
+    <div id="xref-load-bar" class="xref-load-bar">
+      <div id="xref-load-status" class="xref-load-status">Checking…</div>
+      <button type="button" id="btn-load-book-xrefs">Load Cross-References for ${book.name}</button>
+      <button type="button" id="btn-load-remaining-xrefs" hidden>Load remaining books</button>
     </div>`;
 
   const keys = ch.verses.map(v => bible.verseKey(bookId, chapterNum, v.number));
@@ -1520,49 +2749,40 @@ async function renderChapter(bookId, chapterNum, opts = {}) {
   const xrefMap = {};
   const wordMarkMap = {};
   const chainCountMap = {};
-  // Lexicon presence enables Tap-a-word wrappers (fully offline); outlines only on user marks
-  const [lexPack] = await Promise.all([
-    storage.getLexiconPack(),
-    ...keys.map(async (k) => {
-      const [hl, note, xrefs, shared, marks] = await Promise.all([
-        storage.getHighlights(k),
-        storage.getNote(k),
-        storage.getCrossRefs(k),
-        storage.findSharedNoteForVerse(k),
-        storage.getWordMarks(k)
-      ]);
-      highlightMap[k] = hl;
-      const hasPrivate = !!(note && String(note).trim());
-      const hasShared = !!(shared && shared.body && String(shared.body).trim());
-      noteMap[k] = hasPrivate || hasShared;
-      const hasPersonalXref = Array.isArray(xrefs) && xrefs.length > 0;
-      // Green indicator if personal refs OR built-in/loaded TSK data exists
-      const hasTsk = !!(STARTER_TSK[k] && STARTER_TSK[k].length) || false;
-      xrefMap[k] = hasPersonalXref || hasTsk;
-      wordMarkMap[k] = marks;
-    })
+  const [maps, sharedNotes, savedChains, pack] = await Promise.all([
+    storage.getChapterVerseMaps(keys),
+    storage.getAllSharedNotes().catch(() => []),
+    storage.getAllChains().catch(() => []),
+    storage.getTskPack().catch(() => null)
   ]);
-  // Also mark verses that exist in the full TSK pack (if user has loaded it)
-  try {
-    const pack = await storage.getTskPack();
-    if (pack && pack.verses) {
-      for (const k of keys) {
-        if (pack.verses[k] && pack.verses[k].length) xrefMap[k] = true;
-      }
+  Object.assign(highlightMap, maps.highlightMap || {});
+  Object.assign(noteMap, maps.noteMap || {});
+  Object.assign(wordMarkMap, maps.wordMarkMap || {});
+  for (const k of keys) {
+    const hasPersonalXref = !!(maps.xrefPersonal && maps.xrefPersonal[k]);
+    const hasTsk = !!(STARTER_TSK[k] && STARTER_TSK[k].length) ||
+      !!(pack && pack.verses && pack.verses[k] && pack.verses[k].length);
+    xrefMap[k] = hasPersonalXref || hasTsk;
+  }
+  const chapterKeySet = new Set(keys);
+  for (const n of (sharedNotes || [])) {
+    if (!n) continue;
+    const sharedText = String(n.text || n.body || n.note || '').trim();
+    const sharedImgs = Array.isArray(n.imageIds) && n.imageIds.length;
+    if (!sharedText && !sharedImgs) continue;
+    for (const k of (n.verseKeys || n.keys || [])) {
+      if (chapterKeySet.has(k)) noteMap[k] = true;
     }
-  } catch (_) {}
-  try {
-    const savedChains = await storage.getAllChains();
-    for (const c of savedChains) {
-      const seen = new Set();
-      for (const n of (c.nodes || [])) {
-        if (!n || !n.key || seen.has(n.key)) continue;
-        seen.add(n.key);
-        chainCountMap[n.key] = (chainCountMap[n.key] || 0) + 1;
-      }
+  }
+  for (const c of (savedChains || [])) {
+    const seen = new Set();
+    for (const n of (c.nodes || [])) {
+      if (!n || !n.key || seen.has(n.key)) continue;
+      seen.add(n.key);
+      chainCountMap[n.key] = (chainCountMap[n.key] || 0) + 1;
     }
-  } catch (_) {}
-  const enableTap = true; // English sense + occurrence lists work without lexicon
+  }
+  const enableTap = true;
 
   for (const v of ch.verses) {
     const key = bible.verseKey(bookId, chapterNum, v.number);
@@ -1585,7 +2805,10 @@ async function renderChapter(bookId, chapterNum, opts = {}) {
 
     const chips = colors.map(c => {
       const meta = analyze.getColorMeta(c);
-      return `<span class="color-chip" style="background:${meta ? meta.hex : '#666'}" title="${meta ? meta.label : c}"></span>`;
+      const hex = meta ? meta.hex : '#666';
+      const subject = meta ? (meta.meaning || meta.label) : c;
+      const title = meta ? `${meta.label} — ${meta.meaning}` : c;
+      return `<button type="button" class="color-chip-row" data-act="chip" data-key="${key}" data-color="${escapeHtml(c)}" title="${escapeHtml(title)}"><span class="color-chip" style="background:${hex}"></span><span class="color-chip-label">${escapeHtml(subject)}</span></button>`;
     }).join('');
 
     const previewItems = (verseSuggestPreview && verseSuggestPreview.key === key)
@@ -1594,59 +2817,72 @@ async function renderChapter(bookId, chapterNum, opts = {}) {
     const coloredText = buildColoredHtml(v.text, ranges, enableTap, wordMarkMap[key] || [], previewItems);
     const noteCls = noteMap[key] ? ' has-content' : '';
     const xrefCls = xrefMap[key] ? ' has-content' : '';
+    const chainCls = chainCountMap[key] ? ' has-content' : '';
+    const toolsOpen = openVerseToolKeys.has(key);
+    const dots = [
+      colors.length ? `<button type="button" class="verse-dot color" data-act="color" data-key="${key}" title="Color">Color</button>` : '',
+      noteMap[key] ? `<button type="button" class="verse-dot note" data-act="note" data-key="${key}" title="Note">Note</button>` : '',
+      xrefMap[key] ? `<button type="button" class="verse-dot xref" data-act="xref" data-key="${key}" title="Cross-refs">X-ref</button>` : '',
+      chainCountMap[key] ? `<button type="button" class="verse-dot chain" data-act="chains" data-key="${key}" title="Chains">Chain</button>` : ''
+    ].join('');
 
     verseEl.innerHTML = `
       <span class="verse-num" data-act-verse="${key}" title="Word-level color suggestions">${v.number}</span>
       <span class="verse-text">${coloredText}</span>
       <div class="color-chips">${chips}</div>
-      <div class="verse-actions">
+      <div class="verse-status-row">
+        <span class="verse-dots">${dots}</span>
+        <button type="button" class="verse-tools-toggle" data-act="tools" data-key="${key}">${toolsOpen ? 'Hide tools' : 'Tools'}</button>
+      </div>
+      <div class="verse-actions${toolsOpen ? '' : ' is-collapsed'}">
         <button type="button" data-act="analyze" data-key="${key}">Analyze</button>
+        <button type="button" data-act="anchor" data-key="${key}">Set Anchor</button>
         <button type="button" data-act="color" data-key="${key}">Color</button>
         <button type="button" data-act="note" data-key="${key}" class="${noteCls.trim()}">Note</button>
         <button type="button" data-act="xref" data-key="${key}" class="${xrefCls.trim()}">Cross-refs</button>
-        <button type="button" data-act="chains" data-key="${key}" class="${(chainCountMap[key] ? 'has-content' : '')}">Chains${chainCountMap[key] ? ' ' + chainCountMap[key] : ''}</button>
+        <button type="button" data-act="chains" data-key="${key}" class="${chainCls.trim()}">Chains${chainCountMap[key] ? ' ' + chainCountMap[key] : ''}</button>
         <button type="button" data-act="tkn" data-key="${key}">Then-Now</button>
+        <button type="button" data-act="places" data-key="${key}">Places</button>
       </div>
     `;
     main.appendChild(verseEl);
   }
 
   mountSuggestBar(main);
+  mountColorTray(main);
 
   // Wire "Load Cross-References for this book" — clear permanent states only
   const loadBtn = document.getElementById('btn-load-book-xrefs');
   const loadStatus = document.getElementById('xref-load-status');
   if (loadBtn && loadStatus) {
+    const remainBtn = document.getElementById('btn-load-remaining-xrefs');
+    const bar = document.getElementById('xref-load-bar');
     const setLoadedUI = (count) => {
-      loadStatus.innerHTML = `<span style="color:#2ecc71;font-weight:700">✓ Cross-references loaded for ${book.name}</span>` +
-        (count ? `<br><span style="font-size:0.9em;color:var(--text-dim)">${count} verses in this book have links</span>` : '');
-      loadBtn.textContent = '✓ Loaded for ' + book.name;
-      loadBtn.disabled = true;
-      loadBtn.style.background = '#1b7a3d';
-      loadBtn.style.color = '#fff';
-      loadBtn.style.border = '1px solid #2ecc71';
+      loadStatus.innerHTML = `<span class="xref-ok">✓ Cross-references loaded for ${escapeHtml(book.name)}</span>` +
+        (count ? ` · ${count} verses` : '');
+      loadBtn.hidden = true;
+      if (bar) bar.classList.add('is-loaded');
+      if (remainBtn) remainBtn.hidden = true;
     };
     const setNotLoadedUI = () => {
-      loadStatus.textContent = 'Not loaded yet. Tap the button once to load cross-references for this book. They will stay loaded.';
+      loadStatus.textContent = 'Not loaded yet. Tap once to load cross-references for this book. They stay on this device.';
+      loadBtn.hidden = false;
       loadBtn.disabled = false;
       loadBtn.textContent = 'Load Cross-References for ' + book.name;
-      loadBtn.style.background = '';
-      loadBtn.style.color = '';
-      loadBtn.style.border = '';
+      if (bar) bar.classList.remove('is-loaded');
     };
 
     (async () => {
-      const pack = await storage.getTskPack();
-      const loadedBooks = (pack && Array.isArray(pack.loadedBooks)) ? pack.loadedBooks : [];
+      const packNow = await storage.getTskPack();
+      const loadedBooks = (packNow && Array.isArray(packNow.loadedBooks)) ? packNow.loadedBooks : [];
       const isLoaded = loadedBooks.includes(bookId);
       let count = 0;
       const prefix = bookId + '.';
-      if (pack && pack.verses) {
-        for (const k of Object.keys(pack.verses)) {
+      if (packNow && packNow.verses) {
+        for (const k of Object.keys(packNow.verses)) {
           if (k.startsWith(prefix)) count++;
         }
       }
-      // Starter-only does not count as "fully loaded by user"
       if (isLoaded) setLoadedUI(count);
       else setNotLoadedUI();
     })();
@@ -1657,15 +2893,42 @@ async function renderChapter(bookId, chapterNum, opts = {}) {
       try {
         const count = await loadCrossRefsForBook(bookId, book.name);
         setLoadedUI(count);
-        // Brief pause so the user sees the success state, then refresh greens
         setTimeout(() => {
           renderChapter(bookId, chapterNum, { preserveScroll: main.scrollTop });
-        }, 900);
+        }, 700);
       } catch (err) {
-        loadStatus.innerHTML = `<span style="color:#e57373;font-weight:700">Not completed.</span> ${escapeHtml(String(err.message || err))}`;
+        loadStatus.innerHTML = `<span class="xref-fail">Not completed.</span> ${escapeHtml(String(err.message || err))}`;
         loadBtn.disabled = false;
+        loadBtn.hidden = false;
         loadBtn.textContent = 'Try again – Load Cross-References for ' + book.name;
       }
+    };
+    if (remainBtn) {
+      remainBtn.onclick = async () => {
+        remainBtn.disabled = true;
+        loadStatus.textContent = 'Loading remaining books…';
+        try {
+          const n = await loadCrossRefsForLoadedBooks();
+          showAppStatus('Cross-references ready for ' + n + ' book(s).', 'ok');
+          renderChapter(bookId, chapterNum, { preserveScroll: main.scrollTop });
+        } catch (err) {
+          loadStatus.innerHTML = `<span class="xref-fail">Not completed.</span> ${escapeHtml(String(err.message || err))}`;
+          remainBtn.disabled = false;
+        }
+      };
+    }
+  }
+
+  const loadMissingBtn = document.getElementById('btn-load-missing-kjv');
+  const dismissLoadBtn = document.getElementById('btn-dismiss-load-kjv');
+  if (loadMissingBtn) {
+    loadMissingBtn.onclick = () => openBookNav({ importTestament: 'both' });
+  }
+  if (dismissLoadBtn) {
+    dismissLoadBtn.onclick = () => {
+      try { localStorage.setItem('kjv-dismiss-load-banner', 'yes'); } catch (_) {}
+      const banner = document.getElementById('load-kjv-banner');
+      if (banner) banner.remove();
     };
   }
 
@@ -1715,12 +2978,24 @@ async function renderChapter(bookId, chapterNum, opts = {}) {
       captureSelectionFromVerse(key);
     }
 
-    if (act === 'analyze') openAnalyze(key);
-    else if (act === 'color') openColorPicker(key);
+    if (act === 'tools') {
+      const row = btn.closest('.verse');
+      const box = row && row.querySelector('.verse-actions');
+      const open = !openVerseToolKeys.has(key);
+      if (open) openVerseToolKeys.add(key);
+      else openVerseToolKeys.delete(key);
+      if (box) box.classList.toggle('is-collapsed', !open);
+      btn.textContent = open ? 'Hide tools' : 'Tools';
+    }
+    else if (act === 'chip') openColorSpanInfo(key, btn.dataset.color);
+    else if (act === 'analyze') openAnalyze(key);
+    else if (act === 'anchor') setAnchorFromVerse(key);
+    else if (act === 'color') openColorSession(key);
     else if (act === 'note') openNote(key);
     else if (act === 'xref') openCrossRefs(key);
     else if (act === 'chains') openVerseChains(key);
     else if (act === 'tkn') openThenKindNow(key);
+    else if (act === 'places') { reopenResearchPlaces = true; openResearch(); }
   };
 
   installSelectionWatchers(main);
@@ -1763,23 +3038,28 @@ function showEmptyState() {
 
 // ---------- Navigation ----------
 
-async function openBookNav() {
+async function openBookNav(opts = {}) {
   const loaded = new Map(books.map(b => [b.id, b]));
+  const lastPos = await storage.getLastPosition().catch(() => null);
+  const lastBookId = lastPos && lastPos.bookId;
 
   function rowHtml(meta) {
     const b = loaded.get(meta.id);
+    const lastMark = meta.id === lastBookId ? ' · Last read' : '';
     if (b) {
-      return `<li class="book-row loaded" data-book="${meta.id}" data-name="${escapeHtml((b.name || meta.name).toLowerCase())}" data-id="${meta.id}">
+      const sample = bible.isSampleBook(b);
+      const state = sample ? 'Sample' : 'On device';
+      return `<li class="book-row loaded" data-book="${meta.id}" data-name="${escapeHtml((b.name || meta.name).toLowerCase())}" data-id="${meta.id}" data-state="${sample ? 'missing' : 'loaded'}">
         <div class="book-row-main">
           <strong>${escapeHtml(b.name || meta.name)}</strong>
-          <span class="book-meta">${b.chapters.length} ch · Loaded</span>
+          <span class="book-meta">${b.chapters.length} ch · ${state}${lastMark}</span>
         </div>
       </li>`;
     }
-    return `<li class="book-row not-loaded" data-book="${meta.id}" data-name="${escapeHtml(meta.name.toLowerCase())}" data-id="${meta.id}">
+    return `<li class="book-row not-loaded" data-book="${meta.id}" data-name="${escapeHtml(meta.name.toLowerCase())}" data-id="${meta.id}" data-state="missing">
       <div class="book-row-main">
         <strong style="color:var(--text-dim)">${escapeHtml(meta.name)}</strong>
-        <span class="book-meta">Not loaded</span>
+        <span class="book-meta">Missing</span>
       </div>
       <button type="button" class="btn-import-book" data-book="${meta.id}" data-name="${escapeHtml(meta.name)}">Import</button>
     </li>`;
@@ -1794,8 +3074,13 @@ async function openBookNav() {
       <h2>Books</h2>
       <input type="search" id="book-search" placeholder="Search books (e.g. gen, matthew, 1 cor)…"
         style="width:100%;padding:0.7rem 0.85rem;font-size:1.05rem;border-radius:8px;border:1px solid var(--border);
-               background:var(--bg);color:var(--text);margin-bottom:0.75rem;min-height:48px;box-sizing:border-box"
+               background:var(--bg);color:var(--text);margin-bottom:0.5rem;min-height:48px;box-sizing:border-box"
         autocomplete="off" enterkeyhint="search">
+      <div class="book-filter-chips" id="book-filter-chips">
+        <button type="button" class="book-filter is-on" data-filter="all">All</button>
+        <button type="button" class="book-filter" data-filter="loaded">On device</button>
+        <button type="button" class="book-filter" data-filter="missing">Missing</button>
+      </div>
       <p id="book-search-hint" style="font-size:0.88em;color:var(--text-dim);margin-bottom:0.75rem;line-height:1.45">
         Canonical order. Tap a loaded book to open chapters. Use <strong>Import missing Old Testament</strong> or <strong>Import missing New Testament</strong> to load the rest from the bundled KJV. Single-book Import still accepts a file.
       </p>
@@ -1924,6 +3209,8 @@ async function openBookNav() {
     return false;
   }
 
+  let bookFilterMode = 'all';
+
   function applyBookFilter() {
     const q = (searchInput.value || '').trim();
     const rows = $$('#book-list li.book-row', overlay);
@@ -1931,10 +3218,11 @@ async function openBookNav() {
     rows.forEach(li => {
       const name = li.dataset.name || '';
       const id = li.dataset.id || li.dataset.book || '';
-      const match = bookMatches(q, name, id);
+      const state = li.dataset.state || (li.classList.contains('loaded') ? 'loaded' : 'missing');
+      const stateOk = bookFilterMode === 'all' || state === bookFilterMode;
+      const match = stateOk && bookMatches(q, name, id);
       li.style.display = match ? '' : 'none';
       if (match) {
-        // determine testament from parent ul
         const ul = li.closest('ul.nav-list');
         if (ul && ul.dataset.test === 'OT') visibleOT++;
         if (ul && ul.dataset.test === 'NT') visibleNT++;
@@ -1958,6 +3246,15 @@ async function openBookNav() {
     }
   }
 
+  $$('#book-filter-chips .book-filter', overlay).forEach((chip) => {
+    chip.onclick = () => {
+      bookFilterMode = chip.dataset.filter || 'all';
+      $$('#book-filter-chips .book-filter', overlay).forEach((c) => {
+        c.classList.toggle('is-on', c === chip);
+      });
+      applyBookFilter();
+    };
+  });
   searchInput.addEventListener('input', applyBookFilter);
   searchInput.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
@@ -1976,7 +3273,8 @@ async function openBookNav() {
     if (hintEl) hintEl.style.display = 'none';
     $('#ch-title', overlay).textContent = book.name + ' – Chapters';
     const grid = $('#ch-grid', overlay);
-    grid.innerHTML = book.chapters.map(c =>
+    const chapters = (book.chapters || []).slice().sort((a, b) => (Number(a.number) || 0) - (Number(b.number) || 0));
+    grid.innerHTML = chapters.map(c =>
       `<button type="button" data-ch="${c.number}">${c.number}</button>`
     ).join('');
     $$('button[data-ch]', grid).forEach(btn => {
@@ -2071,7 +3369,7 @@ async function openBookNav() {
     }
   };
 
-  async function startTestamentImport(testament) {
+  async function startTestamentImport(testament, { reopen = true } = {}) {
     pendingTestament = null;
     pendingSingle = null;
     lastFailedTestament = testament;
@@ -2080,7 +3378,7 @@ async function openBookNav() {
     if (!missing.length) {
       setImportStatus('ok', '✓ ' + label + ' already loaded. Nothing more to import.');
       if (retryBtn) retryBtn.hidden = true;
-      return;
+      return true;
     }
     if (otBtn) otBtn.disabled = true;
     if (ntBtn) ntBtn.disabled = true;
@@ -2093,12 +3391,16 @@ async function openBookNav() {
       const need = bible.expectedTestamentCount(testament);
       setImportStatus('ok', '✓ ' + label + ': added ' + result.imported.length + ' book(s). Now ' + (need - still) + ' of ' + need + ' on this device.');
       lastFailedTestament = null;
-      closeOverlay(overlay);
-      openBookNav();
+      if (reopen) {
+        closeOverlay(overlay);
+        openBookNav();
+      }
+      return true;
     } catch (err) {
       console.error(err);
       setImportStatus('fail', 'Not completed. ' + (err.message || err));
       if (retryBtn) retryBtn.hidden = false;
+      return false;
     } finally {
       if (otBtn) otBtn.disabled = false;
       if (ntBtn) ntBtn.disabled = false;
@@ -2112,6 +3414,22 @@ async function openBookNav() {
   if (retryBtn) retryBtn.onclick = () => {
     if (lastFailedTestament) startTestamentImport(lastFailedTestament);
   };
+
+  if (opts.importTestament === 'both') {
+    (async () => {
+      const otOk = await startTestamentImport('OT', { reopen: false });
+      const ntOk = await startTestamentImport('NT', { reopen: false });
+      books = await storage.getAllBooks();
+      if (otOk && ntOk) {
+        showAppStatus('Bundled KJV books are on this device.', 'ok');
+        closeOverlay(overlay);
+        if (currentBookId) renderChapter(currentBookId, currentChapter);
+        else openBookNav();
+      }
+    })();
+  } else if (opts.importTestament === 'OT' || opts.importTestament === 'NT') {
+    startTestamentImport(opts.importTestament);
+  }
 
   $$('#book-list .btn-import-book', overlay).forEach(btn => {
     btn.onclick = (e) => {
@@ -2129,7 +3447,6 @@ function openColorIndex() {
     <li data-color="${c.id}">
       <span class="swatch" style="background:${c.hex}"></span>
       <div class="meaning">
-        <span class="label">${c.label}</span>
         ${c.meaning}
       </div>
       <button type="button" data-show="${c.id}" style="min-width:auto;padding:0.4rem 0.7rem">Show all</button>
@@ -2159,7 +3476,7 @@ async function openReviewByColor(preselectColor = null) {
   const colorFilter = preselectColor;
 
   const colorOptions = analyze.allColors().map(c =>
-    `<option value="${c.id}" ${c.id === colorFilter ? 'selected' : ''}>${c.label} – ${c.meaning}</option>`
+    `<option value="${c.id}" ${c.id === colorFilter ? 'selected' : ''}>${c.meaning}</option>`
   ).join('');
 
   // Reuse the same panel structure / styles as hierarchical Search for consistency
@@ -2218,7 +3535,7 @@ async function openReviewByColor(preselectColor = null) {
       return ia - ib;
     });
     for (const g of groups) {
-      g.items.sort((a, b) => (a.chapter - b.chapter) || (a.verse - b.verse));
+      g.items.sort((a, b) => (Number(a.chapter) - Number(b.chapter)) || (Number(a.verse) - Number(b.verse)));
     }
     return groups;
   }
@@ -2282,12 +3599,20 @@ async function openReviewByColor(preselectColor = null) {
       renderBookList();
       return;
     }
-    const verseHtml = group.items.map(r => `
-      <div class="search-result" data-key="${r.key}">
-        <span class="ref">${escapeHtml(r.bookName || group.bookName)} ${r.chapter}:${r.verse}</span>
-        ${escapeHtml((r.text || '').slice(0, 140))}${(r.text || '').length > 140 ? '…' : ''}
-      </div>
-    `).join('');
+    const color = $('#review-color', overlay).value;
+    const verseHtml = group.items.map(r => {
+      const row = lastMatches.find((h) => h.key === r.key);
+      const spans = ((row && row.ranges) || []).filter((x) => x.color === color);
+      const quotes = spans.map((s) => '“' + precision.quoteSpan(r.text, s.start, s.end) + '”').filter(Boolean);
+      return `
+      <div class="search-result review-span-row">
+        <div class="search-result" data-key="${r.key}">
+          <span class="ref">${escapeHtml(r.bookName || group.bookName)} ${r.chapter}:${r.verse}</span>
+          ${escapeHtml(quotes.join(' · ') || (r.text || '').slice(0, 140))}
+        </div>
+        <button type="button" class="review-unpaint" data-key="${r.key}">Unpaint</button>
+      </div>`;
+    }).join('');
     resultsEl.innerHTML = `
       <div class="search-back-row">
         <button type="button" class="search-back-btn" id="review-back">← Back to books</button>
@@ -2297,6 +3622,21 @@ async function openReviewByColor(preselectColor = null) {
     `;
     $('#review-back', resultsEl).onclick = () => renderBookList();
     bindVerseClicks(resultsEl);
+    $$('.review-unpaint', resultsEl).forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const key = btn.dataset.key;
+        const colorNow = $('#review-color', overlay).value;
+        const parsed = bible.parseKey(key);
+        const text = bible.getVerseText(books, parsed.bookId, parsed.chapter, parsed.verse) || '';
+        const all = normalizeRanges(await storage.getHighlights(key), text.length);
+        await storage.setHighlights(key, all.filter((r) => r.color !== colorNow));
+        lastMatches = lastMatches.filter((h) => h.key !== key);
+        showAppStatus('Removed ' + colorNow + ' from that verse.', 'ok');
+        renderVerseList();
+      };
+    });
   }
 
   function refresh() {
@@ -2344,7 +3684,7 @@ async function openAnalyze(key) {
           </div>
           <div class="reason">Reason: ${s.reasons.join('; ') || 'pattern match'}</div>
           <div class="actions">
-            <button type="button" data-act="accept" data-color="${s.colorId}">Accept (whole verse)</button>
+            <button type="button" data-act="accept" data-color="${s.colorId}">Accept (frame if speech, else verse)</button>
             <button type="button" data-act="reject" data-color="${s.colorId}">Reject</button>
           </div>
         </div>
@@ -2375,10 +3715,51 @@ async function openAnalyze(key) {
       const reasons = sug ? sug.reasons : [];
 
       if (act === 'accept') {
-        // Apply as whole-verse range
-        const newRanges = [...ranges, { color: colorId, start: 0, end: text.length }];
+        const planned = precision.planColorApply(text, colorId, bookId, null);
+        if (planned.needSense) {
+          const token = planned.needSense;
+          const choices = precision.senseChoices(token.key);
+          const box = document.createElement('div');
+          box.className = 'sense-lock';
+          box.innerHTML = `<p class="sense-lock-copy">${escapeHtml(planned.note)} “${escapeHtml(token.text)}”</p>` +
+            choices.map((c) => `<button type="button" data-sense="${c.id}" data-color="${c.colorId || ''}">${escapeHtml(c.label)}</button>`).join('');
+          const host = overlay.querySelector('.panel') || overlay;
+          const oldBox = host.querySelector('.sense-lock');
+          if (oldBox) oldBox.remove();
+          host.appendChild(box);
+          box.querySelectorAll('button[data-sense]').forEach((b) => {
+            b.onclick = async () => {
+              const senseColor = b.dataset.color;
+              if (!senseColor) {
+                showAppStatus('Left unpainted — sense is not a color subject.', 'ok');
+                closeOverlay(overlay);
+                return;
+              }
+              const choice = choices.find((c) => c.id === b.dataset.sense);
+              const span = precision.identifySpan(text, token, b.dataset.sense) || token;
+              const reason = (choice && choice.reason) || 'Sense kept';
+              const forced = precision.planColorApply(text, senseColor, bookId, {
+                start: span.start,
+                end: span.end
+              }, { senseResolved: true, reason });
+              const next = precision.mergeRanges(ranges, forced.ranges, text.length);
+              await storage.setHighlights(key, next);
+              await analyze.recordFeedback(senseColor, reasons, 'accept');
+              closeOverlay(overlay);
+              showAppStatus(reason + ' marked on that word.', 'ok');
+              await renderChapter(currentBookId, currentChapter);
+              setTimeout(() => {
+                const t = document.getElementById('v-' + key.replace(/\./g, '-'));
+                if (t) t.scrollIntoView({ block: 'center' });
+              }, 80);
+            };
+          });
+          return;
+        }
+        const newRanges = precision.mergeRanges(ranges, planned.ranges, text.length);
         await storage.setHighlights(key, newRanges);
         await analyze.recordFeedback(colorId, reasons, 'accept');
+        if (planned.note) showAppStatus(planned.note, 'ok');
       } else if (act === 'reject') {
         await analyze.recordFeedback(colorId, reasons, 'reject');
       }
@@ -2392,8 +3773,458 @@ async function openAnalyze(key) {
   });
 }
 
+// ---------- Color session tray (step 1: selections stay open) ----------
+function lockSelectionForKey(key) {
+  captureSelectionFromVerse(key);
+  if (!(pendingSelection && pendingSelection.key === key && pendingSelection.end > pendingSelection.start)) {
+    return null;
+  }
+  const parsed = bible.parseKey(key);
+  const plain = bible.getVerseText(books, parsed.bookId, parsed.chapter, parsed.verse) || "";
+  let sel = {
+    key,
+    start: pendingSelection.start,
+    end: pendingSelection.end,
+    text: pendingSelection.text
+  };
+  if (sel.text && plain) {
+    const selText = stripLeadingVerseNum(String(sel.text)).trim();
+    if (selText && selText.length < plain.length) {
+      let located = locateSelected(plain, selText, sel.start || 0);
+      if (!located && plain.startsWith(selText)) located = { start: 0, end: selText.length };
+      if (!located) located = locateSelected(plain, selText, 0);
+      if (located && (located.end - located.start) < plain.length) {
+        sel = { key, start: located.start, end: located.end, text: plain.slice(located.start, located.end) };
+      }
+    }
+  }
+  if (!(sel.end > sel.start)) return null;
+  return sel;
+}
+
+function refreshColorTrayLabel() {
+  const el = document.getElementById("color-tray-sel");
+  if (!el || !colorSession) return;
+  if (colorSession.sense) {
+    el.textContent = colorSession.sense.note + " \u201c" + colorSession.sense.token.text + "\u201d";
+    return;
+  }
+  if (colorSession.mode === "suggest" && verseSuggestPreview) {
+    const parsed = bible.parseKey(colorSession.key);
+    const plain = bible.getVerseText(books, parsed.bookId, parsed.chapter, parsed.verse) || "";
+    const item = verseSuggestPreview.items.find((it) => it.keep && it.start === colorSession.selectedStart);
+    if (item) {
+      const words = plain.slice(item.start, item.end);
+      el.textContent = "Not saved. This group: \u201c" + words.slice(0, 70) + "\u201d Tap a color, or tap it again to drop.";
+      return;
+    }
+    el.textContent = "Not saved. Tap a faint group, then a color. Or select words the app missed.";
+    return;
+  }
+  const sel = (pendingSelection && pendingSelection.key === colorSession.key && pendingSelection.end > pendingSelection.start)
+    ? pendingSelection : null;
+  el.textContent = sel
+    ? "Selected: \u201c" + sel.text.slice(0, 80) + (sel.text.length > 80 ? "\u2026" : "") + "\u201d"
+    : "Select words, then tap a color.";
+}
+
+function openColorSession(key) {
+  if (verseSuggestPreview && verseSuggestPreview.key === key) {
+    colorSession = {
+      key,
+      sense: null,
+      mode: "suggest",
+      selectedStart: colorSession && colorSession.key === key ? colorSession.selectedStart : null
+    };
+    mountColorTray(document.getElementById("main"));
+    return;
+  }
+  if (verseSuggestPreview) verseSuggestPreview = null;
+  colorSession = { key, sense: null, mode: "paint", selectedStart: null };
+  captureSelectionFromVerse(key);
+  mountColorTray(document.getElementById("main"));
+}
+
+function closeColorSession() {
+  colorSession = null;
+  document.body.classList.remove("color-tray-open");
+  const old = document.getElementById("color-tray");
+  if (old) old.remove();
+}
+
+function punchPreview(items, add) {
+  const next = [];
+  for (const it of items) {
+    if (it.end <= add.start || it.start >= add.end) next.push(it);
+    else {
+      if (it.start < add.start) next.push({ ...it, end: add.start });
+      if (it.end > add.end) next.push({ ...it, start: add.end });
+    }
+  }
+  next.push(add);
+  return next;
+}
+
+async function applyPreviewColor(colorId, useSel, opts) {
+  if (!colorSession || !verseSuggestPreview) return;
+  const key = colorSession.key;
+  const parsed = bible.parseKey(key);
+  const plain = bible.getVerseText(books, parsed.bookId, parsed.chapter, parsed.verse) || "";
+  const planned = precision.planColorApply(plain, colorId, parsed.bookId, useSel, opts);
+  if (planned.needSense) {
+    colorSession.sense = {
+      note: planned.note,
+      token: planned.needSense,
+      choices: precision.senseChoices(planned.needSense.key)
+    };
+    mountColorTray(document.getElementById("main"));
+    return;
+  }
+  let items = verseSuggestPreview.items.slice();
+  for (const r of planned.ranges) {
+    items = punchPreview(items, {
+      start: r.start,
+      end: r.end,
+      colorId: r.color || colorId,
+      reason: planned.note || "Added from the selection. Not saved.",
+      keep: true
+    });
+  }
+  verseSuggestPreview.items = items;
+  colorSession.sense = null;
+  colorSession.selectedStart = planned.ranges.length ? planned.ranges[0].start : null;
+  pendingSelection = null;
+  try { window.getSelection().removeAllRanges(); } catch (_) {}
+  if (planned.note) showAppStatus(planned.note + " Not saved.", "ok");
+  const main = document.getElementById("main");
+  const scrollTop = main ? main.scrollTop : 0;
+  pauseChromeHide(600);
+  await renderChapter(currentBookId, currentChapter, { preserveScroll: scrollTop });
+  pauseChromeHide(600);
+}
+
+async function onSuggestColorTap(colorId) {
+  if (!colorSession || !verseSuggestPreview) return;
+  const sel = lockSelectionForKey(colorSession.key);
+  const selected = verseSuggestPreview.items.find((it) => it.keep && it.start === colorSession.selectedStart);
+  if (sel && (!selected || sel.start !== selected.start || sel.end !== selected.end)) {
+    await applyPreviewColor(colorId, { start: sel.start, end: sel.end });
+    return;
+  }
+  if (selected) {
+    await applyPreviewColor(colorId, { start: selected.start, end: selected.end });
+    return;
+  }
+  showAppStatus("Tap a faint group, or select words the app missed.", "ok");
+}
+
+async function keepSuggestPreview() {
+  if (!verseSuggestPreview) return;
+  const key = verseSuggestPreview.key;
+  const parsed = bible.parseKey(key);
+  const text = bible.getVerseText(books, parsed.bookId, parsed.chapter, parsed.verse) || "";
+  const existing = normalizeRanges(await storage.getHighlights(key), text.length);
+  const incoming = verseSuggestPreview.items
+    .filter((it) => it.keep)
+    .map((it) => ({ color: it.colorId, start: it.start, end: it.end }));
+  await storage.setHighlights(key, precision.mergeRanges(existing, incoming, text.length));
+  verseSuggestPreview = null;
+  closeColorSession();
+  showAppStatus("Saved.", "ok");
+  const main = document.getElementById("main");
+  const scrollTop = main ? main.scrollTop : 0;
+  pauseChromeHide(600);
+  await renderChapter(currentBookId, currentChapter, { preserveScroll: scrollTop });
+  pauseChromeHide(600);
+}
+
+async function clearSuggestPreview() {
+  verseSuggestPreview = null;
+  closeColorSession();
+  const main = document.getElementById("main");
+  const scrollTop = main ? main.scrollTop : 0;
+  pauseChromeHide(600);
+  await renderChapter(currentBookId, currentChapter, { preserveScroll: scrollTop });
+  pauseChromeHide(600);
+}
+
+async function paintSessionSelection(colorId, useSel, opts) {
+  if (!colorSession) return;
+  if (colorSession.mode === "suggest") return applyPreviewColor(colorId, useSel, opts);
+  const key = colorSession.key;
+  const parsed = bible.parseKey(key);
+  const plain = bible.getVerseText(books, parsed.bookId, parsed.chapter, parsed.verse) || "";
+  let ranges = normalizeRanges(await storage.getHighlights(key), plain.length);
+  const planned = precision.planColorApply(plain, colorId, parsed.bookId, useSel, opts);
+  if (planned.needSense) {
+    colorSession.sense = {
+      note: planned.note,
+      token: planned.needSense,
+      choices: precision.senseChoices(planned.needSense.key)
+    };
+    mountColorTray(document.getElementById("main"));
+    return;
+  }
+  ranges = precision.mergeRanges(
+    planned.mode === "whole-verse" ? [] : ranges,
+    planned.ranges,
+    plain.length
+  );
+  if (planned.mode === "whole-verse") ranges = planned.ranges;
+  await storage.setHighlights(key, ranges);
+  pendingSelection = null;
+  colorSession.sense = null;
+  try { window.getSelection().removeAllRanges(); } catch (_) {}
+  if (planned.note) showAppStatus(planned.note, "ok");
+  const main = document.getElementById("main");
+  const scrollTop = main ? main.scrollTop : 0;
+  pauseChromeHide(600);
+  await renderChapter(currentBookId, currentChapter, { preserveScroll: scrollTop });
+  pauseChromeHide(600);
+}
+
+function mountColorTray(main) {
+  const old = document.getElementById("color-tray");
+  if (old) old.remove();
+  document.body.classList.remove("color-tray-open");
+  if (!colorSession || !colorSession.key) return;
+  const parsed = bible.parseKey(colorSession.key);
+  if (parsed.bookId !== currentBookId || parsed.chapter !== currentChapter) {
+    colorSession = null;
+    verseSuggestPreview = null;
+    return;
+  }
+  const tray = document.createElement("div");
+  tray.id = "color-tray";
+  tray.className = "color-tray";
+  tray.setAttribute("role", "region");
+  tray.setAttribute("aria-label", "Color session");
+  const book = books.find((b) => b.id === parsed.bookId);
+  const ref = (book ? book.name : parsed.bookId) + " " + parsed.chapter + ":" + parsed.verse;
+  if (colorSession.sense) {
+    const s = colorSession.sense;
+    tray.innerHTML = `
+      <div class="color-tray-top">
+        <p id="color-tray-sel" class="color-tray-sel"></p>
+        <button type="button" id="color-tray-done">Done</button>
+      </div>
+      <p class="color-tray-ref">${escapeHtml(ref)}</p>
+      <div class="color-tray-sense">
+        ${s.choices.map((c) => `<button type="button" data-sense="${escapeHtml(c.id)}" data-color="${escapeHtml(c.colorId || "")}">${escapeHtml(c.label)}</button>`).join("")}
+        <button type="button" id="color-tray-sense-back">Back to colors</button>
+      </div>`;
+  } else {
+    const chips = analyze.allColors().map((c) => `
+      <button type="button" class="color-tray-chip" data-color="${c.id}" title="${escapeHtml(c.label + ' — ' + c.meaning)}">
+        <span class="swatch" style="background:${c.hex}"></span>
+        <span class="color-tray-meaning">${escapeHtml(c.meaning)}</span>
+      </button>`).join("");
+    const suggest = colorSession.mode === "suggest";
+    tray.innerHTML = `
+      <div class="color-tray-top">
+        <p id="color-tray-sel" class="color-tray-sel"></p>
+        ${suggest ? "" : '<button type="button" id="color-tray-done">Done</button>'}
+      </div>
+      <p class="color-tray-ref">${escapeHtml(ref)}${suggest ? " \u00b7 not saved" : " \u00b7 same tray for the next group"}</p>
+      <div class="color-tray-chips">${chips}</div>
+      <div class="color-tray-extra">
+        ${suggest
+          ? `<button type="button" id="color-tray-keep" ${verseSuggestPreview && verseSuggestPreview.items.some((it) => it.keep) ? "" : "disabled"}>Keep</button><button type="button" id="color-tray-clear">Clear</button>`
+          : '<button type="button" id="color-tray-clear-sel">Clear selected</button><button type="button" id="color-tray-clear-all">Clear verse</button>'}
+      </div>`;
+  }
+  document.body.appendChild(tray);
+  document.body.classList.add("color-tray-open");
+  refreshColorTrayLabel();
+
+  const done = document.getElementById("color-tray-done");
+  if (done) done.onclick = () => {
+    if (colorSession && colorSession.mode === "suggest") clearSuggestPreview();
+    else closeColorSession();
+  };
+  const senseBack = document.getElementById("color-tray-sense-back");
+  if (senseBack) senseBack.onclick = () => {
+    colorSession.sense = null;
+    mountColorTray(document.getElementById("main"));
+  };
+
+  tray.querySelectorAll(".color-tray-chip").forEach((btn) => {
+    btn.onclick = async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (colorSession && colorSession.mode === "suggest") {
+        await onSuggestColorTap(btn.dataset.color);
+        return;
+      }
+      const sel = lockSelectionForKey(colorSession.key);
+      if (!sel) {
+        showAppStatus("Select words, then tap a color.", "ok");
+        refreshColorTrayLabel();
+        return;
+      }
+      await paintSessionSelection(btn.dataset.color, { start: sel.start, end: sel.end });
+    };
+  });
+
+  tray.querySelectorAll("button[data-sense]").forEach((btn) => {
+    btn.onclick = async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const token = colorSession && colorSession.sense ? colorSession.sense.token : null;
+      if (!token) return;
+      const senseColor = btn.dataset.color;
+      if (!senseColor) {
+        colorSession.sense = null;
+        pendingSelection = null;
+        showAppStatus("Left unpainted \u2014 sense is not a color subject.", "ok");
+        mountColorTray(document.getElementById("main"));
+        return;
+      }
+      const choice = (colorSession.sense.choices || []).find((c) => c.id === btn.dataset.sense);
+      const parsed = bible.parseKey(colorSession.key);
+      const plain = bible.getVerseText(books, parsed.bookId, parsed.chapter, parsed.verse) || "";
+      const span = precision.identifySpan(plain, token, btn.dataset.sense) || token;
+      const reason = (choice && choice.reason) || "Sense kept";
+      colorSession.sense = null;
+      await paintSessionSelection(senseColor, { start: span.start, end: span.end }, {
+        senseResolved: true,
+        reason
+      });
+    };
+  });
+
+  const clearSel = document.getElementById("color-tray-clear-sel");
+  if (clearSel) {
+    clearSel.onclick = async () => {
+      const sel = lockSelectionForKey(colorSession.key);
+      if (!sel) {
+        showAppStatus("Select the painted words to clear.", "ok");
+        return;
+      }
+      const key = colorSession.key;
+      const parsedNow = bible.parseKey(key);
+      const plain = bible.getVerseText(books, parsedNow.bookId, parsedNow.chapter, parsedNow.verse) || "";
+      const ranges = normalizeRanges(await storage.getHighlights(key), plain.length);
+      const punched = [];
+      for (const r of ranges) {
+        if (r.end <= sel.start || r.start >= sel.end) punched.push(r);
+        else {
+          if (r.start < sel.start) punched.push({ color: r.color, start: r.start, end: sel.start });
+          if (r.end > sel.end) punched.push({ color: r.color, start: sel.end, end: r.end });
+        }
+      }
+      await storage.setHighlights(key, punched);
+      pendingSelection = null;
+      try { window.getSelection().removeAllRanges(); } catch (_) {}
+      showAppStatus("Cleared color on the selected words.", "ok");
+      const scrollTop = main ? main.scrollTop : 0;
+      pauseChromeHide(600);
+      await renderChapter(currentBookId, currentChapter, { preserveScroll: scrollTop });
+      pauseChromeHide(600);
+    };
+  }
+
+  const clearAll = document.getElementById("color-tray-clear-all");
+  if (clearAll) {
+    clearAll.onclick = async () => {
+      await storage.setHighlights(colorSession.key, []);
+      pendingSelection = null;
+      showAppStatus("Cleared colors on this verse.", "ok");
+      const scrollTop = main ? main.scrollTop : 0;
+      pauseChromeHide(600);
+      await renderChapter(currentBookId, currentChapter, { preserveScroll: scrollTop });
+      pauseChromeHide(600);
+    };
+  }
+
+  const keepBtn = document.getElementById("color-tray-keep");
+  if (keepBtn) keepBtn.onclick = () => keepSuggestPreview();
+  const clearPreviewBtn = document.getElementById("color-tray-clear");
+  if (clearPreviewBtn) clearPreviewBtn.onclick = () => clearSuggestPreview();
+
+  if (colorSession.mode === "suggest" && main) {
+    main.querySelectorAll(".tap-suggest, .tap-suggest-off").forEach((el) => {
+      el.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!verseSuggestPreview || !colorSession) return;
+        const start = +el.dataset.start;
+        const item = verseSuggestPreview.items.find((it) => start >= it.start && start < it.end);
+        if (!item) return;
+        if (item.keep && colorSession.selectedStart === item.start) {
+          item.keep = false;
+          colorSession.selectedStart = null;
+        } else {
+          item.keep = true;
+          colorSession.selectedStart = item.start;
+        }
+        const scrollTop = main.scrollTop;
+        pauseChromeHide(600);
+        renderChapter(currentBookId, currentChapter, { preserveScroll: scrollTop });
+        pauseChromeHide(600);
+      }, true);
+    });
+  }
+}
+
 // ---------- Color picker (manual multi-select) ----------
 
+
+async function openColorSpanInfo(key, colorId) {
+  const parsed = bible.parseKey(key);
+  const text = bible.getVerseText(books, parsed.bookId, parsed.chapter, parsed.verse) || '';
+  const ranges = normalizeRanges(await storage.getHighlights(key), text.length)
+    .filter((r) => !colorId || r.color === colorId);
+  const meta = analyze.getColorMeta(colorId);
+  const rows = ranges.map((r, i) => {
+    const quoted = precision.quoteSpan(text, r.start, r.end);
+    const why = r.reason || (meta ? (meta.meaning + ' on these words') : 'saved range');
+    return `<div class="span-info-row">
+      <p><strong>${escapeHtml(quoted || '(empty)')}</strong></p>
+      <p class="span-info-why">${escapeHtml(why)} · ${r.start}–${r.end}</p>
+      <button type="button" data-unpaint="${i}">Unpaint this span</button>
+    </div>`;
+  }).join('') || '<p style="color:var(--text-dim)">No saved span for this color on this verse.</p>';
+  const overlay = showOverlay(`
+    <div class="panel">
+      <button class="close" type="button">×</button>
+      <h2>${escapeHtml(meta ? meta.label + ' · ' + meta.meaning : 'Color')}</h2>
+      ${rows}
+      <button type="button" id="span-shrink-frames" style="width:100%;margin-top:0.7rem">Shrink speech colors to frames</button>
+    </div>
+  `);
+  $('.close', overlay).onclick = () => closeOverlay(overlay);
+  $$('[data-unpaint]', overlay).forEach((btn) => {
+    btn.onclick = async () => {
+      const idx = +btn.dataset.unpaint;
+      const all = normalizeRanges(await storage.getHighlights(key), text.length);
+      const target = ranges[idx];
+      const next = all.filter((r) => !(r.color === target.color && r.start === target.start && r.end === target.end));
+      await storage.setHighlights(key, next);
+      closeOverlay(overlay);
+      showAppStatus('Span removed.', 'ok');
+      await renderChapter(currentBookId, currentChapter, { scrollToKey: key });
+    };
+  });
+  const shrink = $('#span-shrink-frames', overlay);
+  if (shrink) {
+    shrink.onclick = async () => {
+      const all = normalizeRanges(await storage.getHighlights(key), text.length);
+      const next = [];
+      for (const r of all) {
+        if (r.color !== 'blue' && r.color !== 'red') { next.push(r); continue; }
+        if ((r.end - r.start) < text.length) { next.push(r); continue; }
+        const planned = precision.planColorApply(text, r.color, parsed.bookId, null);
+        if (planned.mode === 'speech-frame') next.push(...planned.ranges);
+        else next.push(r);
+      }
+      await storage.setHighlights(key, next);
+      closeOverlay(overlay);
+      showAppStatus('Speech colors clipped to frames.', 'ok');
+      await renderChapter(currentBookId, currentChapter, { scrollToKey: key });
+    };
+  }
+}
 
 async function openColorPicker(key) {
   const { bookId, chapter, verse } = bible.parseKey(key);
@@ -2563,34 +4394,173 @@ async function openColorPicker(key) {
       }
     }
 
-    if (useSel && useSel.end > useSel.start && (useSel.end - useSel.start) < plain.length) {
-      const punched = [];
-      for (const r of ranges) {
-        if (r.end <= useSel.start || r.start >= useSel.end) {
-          punched.push(r);
-        } else {
-          if (r.start < useSel.start) punched.push({ color: r.color, start: r.start, end: useSel.start });
-          if (r.end > useSel.end) punched.push({ color: r.color, start: useSel.end, end: r.end });
-        }
-      }
-      punched.push({ color: colorId, start: useSel.start, end: useSel.end });
-      ranges = punched;
-    } else if (useSel && useSel.end > useSel.start && (useSel.end - useSel.start) >= plain.length) {
-      ranges = [{ color: colorId, start: 0, end: plain.length }];
-    } else {
-      // No usable partial selection → whole verse
-      ranges = [{ color: colorId, start: 0, end: plain.length }];
+    const planned = precision.planColorApply(plain, colorId, bookId, useSel);
+    if (planned.needSense) {
+      const token = planned.needSense;
+      const choices = precision.senseChoices(token.key);
+      const box = document.createElement('div');
+      box.className = 'sense-lock';
+      box.innerHTML = `<p class="sense-lock-copy">${escapeHtml(planned.note)} “${escapeHtml(token.text)}”</p>` +
+        choices.map((c) => `<button type="button" data-sense="${c.id}" data-color="${c.colorId || ''}">${escapeHtml(c.label)}</button>`).join('');
+      const host = overlay.querySelector('.panel') || overlay;
+      host.appendChild(box);
+      box.querySelectorAll('button[data-sense]').forEach((b) => {
+        b.onclick = async () => {
+          const senseColor = b.dataset.color;
+          if (!senseColor) {
+            showAppStatus('Left unpainted — sense is not a color subject.', 'ok');
+            pendingSelection = null;
+            closeOverlay(overlay);
+            return;
+          }
+          const choice = choices.find((c) => c.id === b.dataset.sense);
+          const span = precision.identifySpan(plain, token, b.dataset.sense) || token;
+          const reason = (choice && choice.reason) || 'Sense kept';
+          const forced = precision.planColorApply(plain, senseColor, bookId, {
+            start: span.start,
+            end: span.end
+          }, { senseResolved: true, reason });
+          const next = precision.mergeRanges(ranges, forced.ranges, plain.length);
+          await storage.setHighlights(key, next);
+          pendingSelection = null;
+          closeOverlay(overlay);
+          showAppStatus(reason + ' marked on that word.', 'ok');
+          await renderChapter(currentBookId, currentChapter, { scrollToKey: key });
+        };
+      });
+      return;
     }
-
+    ranges = precision.mergeRanges(
+      planned.mode === 'whole-verse' ? [] : ranges,
+      planned.ranges,
+      plain.length
+    );
+    if (planned.mode === 'whole-verse') {
+      ranges = planned.ranges;
+    }
     await storage.setHighlights(key, ranges);
     pendingSelection = null;
     closeOverlay(overlay);
+    if (planned.note) showAppStatus(planned.note, 'ok');
     await renderChapter(currentBookId, currentChapter, { scrollToKey: key });
   };
 }
 
 
+
 // ---------- Notes ----------
+
+const NOTE_IMAGE_URLS = new Map();
+
+function revokeNoteImageUrl(id) {
+  const u = NOTE_IMAGE_URLS.get(id);
+  if (u) {
+    try { URL.revokeObjectURL(u); } catch (_) {}
+    NOTE_IMAGE_URLS.delete(id);
+  }
+}
+
+async function noteImageObjectUrl(id) {
+  if (!id) return '';
+  if (NOTE_IMAGE_URLS.has(id)) return NOTE_IMAGE_URLS.get(id);
+  const rec = await storage.getNoteImage(id);
+  if (!rec || !rec.blob) return '';
+  const url = URL.createObjectURL(rec.blob);
+  NOTE_IMAGE_URLS.set(id, url);
+  return url;
+}
+
+function openNoteImageViewer(url, name) {
+  if (!url) return;
+  const layer = document.createElement('div');
+  layer.className = 'img-viewer';
+  layer.innerHTML = `
+    <button type="button" class="img-viewer-close" aria-label="Close">×</button>
+    <img alt="${escapeHtml(name || 'Saved image')}" src="${url}">
+  `;
+  document.body.appendChild(layer);
+  const close = () => { if (layer.parentNode) layer.parentNode.removeChild(layer); };
+  layer.onclick = (e) => { if (e.target === layer) close(); };
+  layer.querySelector('.img-viewer-close').onclick = close;
+}
+
+function noteImagesMarkup() {
+  return `
+    <div class="note-images-block">
+      <strong class="note-images-label">Images</strong>
+      <p class="note-images-hint">Saved at original size. Tap a thumbnail for full screen.</p>
+      <div class="note-thumbs" data-role="thumbs"></div>
+      <label class="note-add-image">
+        Add image
+        <input type="file" accept="image/*" hidden>
+      </label>
+    </div>
+  `;
+}
+
+function mountNoteImages(root, imageIds) {
+  const ids = Array.isArray(imageIds) ? imageIds.slice() : [];
+  const block = root.querySelector('.note-images-block');
+  if (!block) return { getIds: () => ids.slice() };
+  const thumbs = block.querySelector('[data-role="thumbs"]');
+  const fileInput = block.querySelector('input[type="file"]');
+
+  async function paint() {
+    if (!ids.length) {
+      thumbs.innerHTML = '<p class="note-images-empty">No images yet.</p>';
+      return;
+    }
+    thumbs.innerHTML = ids.map((id) => `
+      <div class="note-thumb" data-id="${escapeHtml(id)}">
+        <button type="button" class="note-thumb-open" data-id="${escapeHtml(id)}" aria-label="Open image">
+          <img alt="" data-src-id="${escapeHtml(id)}">
+        </button>
+        <button type="button" class="note-thumb-del" data-id="${escapeHtml(id)}" aria-label="Remove image">×</button>
+      </div>
+    `).join('');
+    for (const img of thumbs.querySelectorAll('img[data-src-id]')) {
+      const url = await noteImageObjectUrl(img.getAttribute('data-src-id'));
+      if (url) img.src = url;
+    }
+    thumbs.querySelectorAll('.note-thumb-open').forEach((btn) => {
+      btn.onclick = async () => {
+        const url = await noteImageObjectUrl(btn.dataset.id);
+        openNoteImageViewer(url, 'Saved image');
+      };
+    });
+    thumbs.querySelectorAll('.note-thumb-del').forEach((btn) => {
+      btn.onclick = async () => {
+        const id = btn.dataset.id;
+        const i = ids.indexOf(id);
+        if (i >= 0) ids.splice(i, 1);
+        try { await storage.deleteNoteImage(id); } catch (_) {}
+        revokeNoteImageUrl(id);
+        await paint();
+      };
+    });
+  }
+
+  if (fileInput) {
+    fileInput.onchange = async () => {
+      const file = fileInput.files && fileInput.files[0];
+      fileInput.value = '';
+      if (!file) return;
+      if (!String(file.type || '').startsWith('image/')) {
+        alert('Please choose an image.');
+        return;
+      }
+      try {
+        const rec = await storage.saveNoteImage(file);
+        ids.push(rec.id);
+        await paint();
+      } catch (_) {
+        alert('Could not save that image.');
+      }
+    };
+  }
+  paint();
+  return { getIds: () => ids.slice() };
+}
 
 async function openNote(key) {
   const { bookId, chapter, verse } = bible.parseKey(key);
@@ -2598,9 +4568,13 @@ async function openNote(key) {
 
   // Prefer shared note that includes this verse; else private per-verse note
   let shared = await storage.findSharedNoteForVerse(key);
-  let privateText = await storage.getNote(key);
+  let privateRec = await storage.getNoteRecord(key);
+  let privateText = privateRec ? (privateRec.text || '') : '';
   let mode = shared ? 'shared' : 'private';
   let text = shared ? (shared.text || '') : privateText;
+  let workingImageIds = shared
+    ? (Array.isArray(shared.imageIds) ? shared.imageIds.slice() : [])
+    : (privateRec && Array.isArray(privateRec.imageIds) ? privateRec.imageIds.slice() : []);
 
   function linkedListHtml(note) {
     if (!note || !note.verseKeys || !note.verseKeys.length) return '<p style="color:var(--text-dim);font-size:0.9em">No other verses linked.</p>';
@@ -2628,6 +4602,7 @@ async function openNote(key) {
           : 'Private note for this verse only. Link more verses to share one note.'}
       </p>
       <textarea class="note-input" id="note-text" placeholder="Your notes stay on this device only…">${escapeHtml(text)}</textarea>
+      ${noteImagesMarkup()}
 
       <div style="margin-top:0.9rem;padding-top:0.7rem;border-top:1px solid var(--border)">
         <strong style="font-size:0.95em">Linked verses</strong>
@@ -2641,13 +4616,18 @@ async function openNote(key) {
       </div>
 
       <button type="button" id="save-note" style="width:100%;margin-top:1rem;min-height:52px;background:var(--accent);color:#111;font-weight:600">Save Note</button>
+      <button type="button" id="note-print-chapter" style="width:100%;margin-top:0.45rem;min-height:52px">Print this chapter’s notes</button>
+      <button type="button" id="note-copy-chapter" style="width:100%;margin-top:0.45rem;min-height:52px">Copy this chapter’s notes</button>
       ${shared ? `<button type="button" id="unlink-this" style="width:100%;margin-top:0.45rem;min-height:48px;color:var(--danger)">Unlink this verse from shared note</button>
       <button type="button" id="delete-shared" style="width:100%;margin-top:0.45rem;min-height:48px;color:var(--danger)">Delete shared note entirely</button>` : ''}
       <button type="button" id="cancel-note" style="width:100%;margin-top:0.45rem;min-height:48px">Cancel</button>
     </div>
   `);
 
+  const noteImgs = mountNoteImages(overlay, workingImageIds);
   const close = () => closeOverlay(overlay);
+  $('#note-print-chapter', overlay).onclick = () => runPrint(pageChapterNotes());
+  $('#note-copy-chapter', overlay).onclick = () => runCopy(pageChapterNotes());
   $('.close', overlay).onclick = close;
   $('#cancel-note', overlay).onclick = close;
 
@@ -2710,18 +4690,21 @@ async function openNote(key) {
 
     const body = ($('#note-text', overlay).value || '').trim();
 
+    const imgs = noteImgs.getIds();
     if (!shared) {
       // Promote private note to shared
       shared = await storage.saveSharedNote({
         id: null,
         text: body || privateText || '',
-        verseKeys: [...new Set(keys)]
+        verseKeys: [...new Set(keys)],
+        imageIds: imgs
       });
       // Clear private note for this verse to avoid dual storage confusion
-      await storage.setNote(key, '');
+      await storage.setNote(key, '', []);
     } else {
       shared.verseKeys = [...new Set([...(shared.verseKeys || []), ...keys])];
       if (body) shared.text = body;
+      shared.imageIds = imgs;
       await storage.saveSharedNote(shared);
     }
     $('#link-refs', overlay).value = '';
@@ -2731,14 +4714,16 @@ async function openNote(key) {
 
   $('#save-note', overlay).onclick = async () => {
     const body = $('#note-text', overlay).value || '';
+    const imgs = noteImgs.getIds();
     if (shared) {
       shared.text = body;
+      shared.imageIds = imgs;
       if (!shared.verseKeys.includes(key)) shared.verseKeys.push(key);
       await storage.saveSharedNote(shared);
       // keep private empty when shared
-      await storage.setNote(key, '');
+      await storage.setNote(key, '', []);
     } else {
-      await storage.setNote(key, body);
+      await storage.setNote(key, body, imgs);
     }
     closeOverlay(overlay);
     if (currentBookId) await renderChapter(currentBookId, currentChapter, { scrollToKey: key });
@@ -2750,13 +4735,14 @@ async function openNote(key) {
       if (!shared) return;
       // Keep a private copy of the text on this verse
       const body = $('#note-text', overlay).value || shared.text || '';
+      const imgs = noteImgs.getIds();
       shared.verseKeys = shared.verseKeys.filter(k => k !== key);
       if (shared.verseKeys.length === 0) {
         await storage.deleteSharedNote(shared.id);
       } else {
         await storage.saveSharedNote(shared);
       }
-      await storage.setNote(key, body);
+      await storage.setNote(key, body, imgs);
       closeOverlay(overlay);
       if (currentBookId) await renderChapter(currentBookId, currentChapter, { scrollToKey: key });
     };
@@ -2854,7 +4840,8 @@ async function openCrossRefs(key) {
           chapter: currentChapter,
           verseKey: key,
           scrollTop: main ? main.scrollTop : 0,
-          label
+          label: 'Cross-refs · ' + label,
+          reopenXref: true
         });
         updateNavBackButton();
         trailPush(btn.dataset.target, 'xref');
@@ -2890,7 +4877,8 @@ async function openCrossRefs(key) {
                 chapter: currentChapter,
                 verseKey: key,
                 scrollTop: main ? main.scrollTop : 0,
-                label: `${currentBookId} ${currentChapter}`
+                label: `Cross-refs · ${currentBookId} ${currentChapter}`,
+                reopenXref: true
               });
               updateNavBackButton();
               trailPush(target, 'tsk');
@@ -2908,7 +4896,8 @@ async function openCrossRefs(key) {
           chapter: currentChapter,
           verseKey: key,
           scrollTop: main ? main.scrollTop : 0,
-          label: `${currentBookId} ${currentChapter}`
+          label: `Cross-refs · ${currentBookId} ${currentChapter}`,
+          reopenXref: true
         });
         updateNavBackButton();
         trailPush(parsed.key, 'tsk');
@@ -2964,15 +4953,21 @@ async function openCrossRefs(key) {
 }
 
 function parseUserRef(raw) {
-  // Accept "jhn.3.16" or "John 3:16" / "Gen 1:1"
-  let m = raw.match(/^([a-z0-9]+)\.(\d+)\.(\d+)$/i);
+  // Accept "jhn.3.16" or "John 3:16" / "Gen 1:1" / "John 3"
+  const text = String(raw || '').trim();
+  let m = text.match(/^([a-z0-9]+)\.(\d+)\.(\d+)$/i);
   if (m) {
-    return { key: `${m[1].toLowerCase()}.${m[2]}.${m[3]}`, label: raw };
+    return { key: `${m[1].toLowerCase()}.${m[2]}.${m[3]}`, label: text };
   }
-  m = raw.match(/^([1-3]?\s*[A-Za-z]+)\s+(\d+)\s*:\s*(\d+)$/);
+  m = text.match(/^([1-3]?\s*[A-Za-z]+)\s+(\d+)\s*:\s*(\d+)$/);
   if (m) {
     const abbrev = simpleAbbrev(m[1].trim());
-    if (abbrev) return { key: `${abbrev}.${m[2]}.${m[3]}`, label: raw };
+    if (abbrev) return { key: `${abbrev}.${m[2]}.${m[3]}`, label: text };
+  }
+  m = text.match(/^([1-3]?\s*[A-Za-z]+)\s+(\d+)$/);
+  if (m) {
+    const abbrev = simpleAbbrev(m[1].trim());
+    if (abbrev) return { key: `${abbrev}.${m[2]}.1`, label: text, chapterOnly: true };
   }
   return null;
 }
@@ -3053,7 +5048,7 @@ async function jumpToRef(targetKey) {
   const { bookId, chapter, verse } = bible.parseKey(targetKey);
   // If the target book is not loaded, just inform the user
   if (!books.find(b => b.id === bookId)) {
-    alert(`Book “${bookId}” is not loaded yet. Import it first, then the cross-reference will work.`);
+    showAppStatus('Book “' + bookId + '” is not loaded yet. Import it first.', 'fail');
     // undo stack push if we cannot complete the jump
     if (navStack.length) navStack.pop();
     updateNavBackButton();
@@ -3080,7 +5075,7 @@ function openSearch() {
           <h2 class="search-title">Search (loaded books + subjects)</h2>
           <button type="button" class="close search-close" aria-label="Close">×</button>
         </div>
-        <input type="search" class="search-box" id="search-input" placeholder="Word or subject (funeral, pray…)" autocomplete="off" enterkeyhint="search">
+        <input type="search" class="search-box" id="search-input" placeholder="Word, subject, or John 3:16" autocomplete="off" enterkeyhint="search">
       </div>
       <div id="search-results" class="search-body"></div>
     </div>
@@ -3096,6 +5091,7 @@ function openSearch() {
   let timer = null;
   let lastResults = [];   // flat matches from last word search
   let lastSubjects = [];  // pack topics first, then Step A aliases
+  let lastRefHit = null;  // parsed John 3:16 style jump
   let topicsPack = null;
   storage.getTopicsPack().then((p) => { topicsPack = p; }).catch(() => {});
   let viewMode = 'books'; // 'books' | 'verses' | 'subject'
@@ -3113,11 +5109,14 @@ function openSearch() {
       }
       map.get(r.bookId).matches.push(r);
     }
-    // Sort groups by canonical order; verses already in chapter/verse order from search
+    // Canon book order, then chapter and verse as numbers (10 after 9, not after 1).
     return Array.from(map.values()).sort((a, b) => {
       const ia = canonIndex.has(a.bookId) ? canonIndex.get(a.bookId) : 999;
       const ib = canonIndex.has(b.bookId) ? canonIndex.get(b.bookId) : 999;
       return ia - ib;
+    }).map(g => {
+      g.matches.sort((a, b) => (Number(a.chapter) - Number(b.chapter)) || (Number(a.verse) - Number(b.verse)));
+      return g;
     });
   }
 
@@ -3176,6 +5175,23 @@ function openSearch() {
     });
   }
 
+  function refJumpHtml() {
+    if (!lastRefHit) return '';
+    const parsed = bible.parseKey(lastRefHit.key);
+    const meta = bible.CANONICAL_BOOKS.find((b) => b.id === parsed.bookId);
+    const name = meta ? meta.name : parsed.bookId;
+    const label = lastRefHit.chapterOnly
+      ? (name + ' ' + parsed.chapter)
+      : (name + ' ' + parsed.chapter + ':' + parsed.verse);
+    const loaded = books.find((b) => b.id === parsed.bookId);
+    const note = loaded ? '' : ' <span class="match-count">not loaded</span>';
+    return `<p class="subject-section-label">Go to reference</p>
+      <div class="search-result search-ref-jump" data-key="${escapeHtml(lastRefHit.key)}" role="button" tabindex="0">
+        <span class="ref">${escapeHtml(label)}</span>
+        Open this verse${note}
+      </div>`;
+  }
+
   function renderBookList() {
     viewMode = 'books';
     selectedBookId = null;
@@ -3183,7 +5199,8 @@ function openSearch() {
     const groups = groupByBook(lastResults);
     const q = input.value.trim();
     const subHtml = subjectBlockHtml();
-    if (!groups.length && !lastSubjects.length) {
+    const refHtml = refJumpHtml();
+    if (!groups.length && !lastSubjects.length && !lastRefHit) {
       resultsEl.innerHTML = q.length >= 2 ? '<p style="color:var(--text-dim);padding:0.5rem 0">No matches.</p>' : '';
       return;
     }
@@ -3198,8 +5215,9 @@ function openSearch() {
     } else if (q.length >= 2 && lastSubjects.length) {
       wordHtml = '<p style="color:var(--text-dim);padding:0.4rem 0 0.8rem;font-size:0.92em">No word matches in loaded books.</p>';
     }
-    resultsEl.innerHTML = subHtml + wordHtml;
+    resultsEl.innerHTML = refHtml + wordHtml + subHtml;
     bindSubjectRows(resultsEl);
+    bindVerseClicks(resultsEl);
     $$('.search-book-row[data-book-id]', resultsEl).forEach(row => {
       const go = () => {
         selectedBookId = row.dataset.bookId;
@@ -3275,6 +5293,7 @@ function openSearch() {
     clearTimeout(timer);
     timer = setTimeout(async () => {
       const q = input.value.trim();
+      lastRefHit = parseUserRef(q);
       if (q.length >= 2) {
         if (!topicsPack) {
           try { topicsPack = await storage.getTopicsPack(); } catch (_) { topicsPack = null; }
@@ -3286,13 +5305,19 @@ function openSearch() {
       } else {
         lastSubjects = [];
       }
-      lastResults = await bible.searchBooks(q, books);
+      if (q.length >= 2 && !lastRefHit) {
+        resultsEl.innerHTML = '<p class="search-scan-status">Scanning loaded KJV…</p>';
+        lastResults = await bible.searchBooks(q, books, (name, n, total) => {
+          resultsEl.innerHTML = '<p class="search-scan-status">Scanning ' + escapeHtml(name) + ' (' + n + ' of ' + total + ')…</p>';
+        });
+      } else {
+        lastResults = [];
+      }
       searchSession.query = q;
       searchSession.viewMode = 'books';
       searchSession.selectedBookId = null;
       searchSession.selectedSubjectId = null;
       persistSearchSession();
-      // Any new search returns to book-list view
       renderBookList();
     }, 220);
   };
@@ -3308,7 +5333,8 @@ function openSearch() {
     const aliasHits = suggestSubjectHeadings(q);
     const seen = new Set(packHits.map((h) => (h.name || '').toLowerCase()));
     lastSubjects = packHits.concat(aliasHits.filter((h) => !seen.has((h.name || '').toLowerCase())));
-    lastResults = await bible.searchBooks(q, books);
+    lastRefHit = parseUserRef(q);
+    lastResults = lastRefHit ? [] : await bible.searchBooks(q, books);
     if (searchSession.viewMode === 'subject' && searchSession.selectedSubjectId) {
       selectedSubjectId = searchSession.selectedSubjectId;
       renderSubjectRefs();
@@ -3327,6 +5353,1061 @@ function openSearch() {
 }
 
 
+// ---------- Verse notes list + filter ----------
+function formatNoteRefLabel(key) {
+  const parsed = bible.parseKey(key);
+  if (!parsed || !parsed.bookId) return key || '';
+  const meta = bible.CANONICAL_BOOKS.find(b => b.id === parsed.bookId);
+  const name = meta ? meta.name : parsed.bookId.toUpperCase();
+  return `${name} ${parsed.chapter}:${parsed.verse}`;
+}
+
+function noteCanonRank(key) {
+  const parsed = bible.parseKey(key) || {};
+  const idx = bible.CANONICAL_BOOKS.findIndex(b => b.id === parsed.bookId);
+  const book = idx < 0 ? 999 : idx;
+  return book * 100000 + (Number(parsed.chapter) || 0) * 100 + (Number(parsed.verse) || 0);
+}
+
+// Digit runs compare as numbers, so "1 Samuel 10" follows "1 Samuel 2".
+function naturalCompare(a, b) {
+  const as = String(a || '');
+  const bs = String(b || '');
+  const re = /(\d+)|(\D+)/g;
+  const ap = as.match(re) || [];
+  const bp = bs.match(re) || [];
+  const n = Math.max(ap.length, bp.length);
+  for (let i = 0; i < n; i++) {
+    const x = ap[i] || '';
+    const y = bp[i] || '';
+    if (!x) return -1;
+    if (!y) return 1;
+    const xn = /^\d+$/.test(x);
+    const yn = /^\d+$/.test(y);
+    if (xn && yn) {
+      const d = Number(x) - Number(y);
+      if (d) return d;
+      if (x.length !== y.length) return x.length - y.length;
+    } else {
+      const c = x.toLowerCase().localeCompare(y.toLowerCase());
+      if (c) return c;
+    }
+  }
+  return 0;
+}
+
+function summaryBookMatch(title) {
+  const lower = String(title || '').trim().toLowerCase();
+  let best = null;
+  for (const meta of bible.CANONICAL_BOOKS) {
+    const name = String(meta.name || '').toLowerCase();
+    if (!name) continue;
+    if (lower === name || lower.startsWith(name + ' ')) {
+      if (!best || name.length > best.nameLen) best = { meta, nameLen: name.length };
+    }
+  }
+  return best;
+}
+
+function compareSummaryNotes(a, b) {
+  const ta = String(a && a.title || '').trim();
+  const tb = String(b && b.title || '').trim();
+  const ma = summaryBookMatch(ta);
+  const mb = summaryBookMatch(tb);
+  const ia = ma ? bible.CANONICAL_BOOKS.findIndex(x => x.id === ma.meta.id) : 1000;
+  const ib = mb ? bible.CANONICAL_BOOKS.findIndex(x => x.id === mb.meta.id) : 1000;
+  if (ia !== ib) return ia - ib;
+  const resta = ma ? ta.slice(ma.nameLen).trim() : ta;
+  const restb = mb ? tb.slice(mb.nameLen).trim() : tb;
+  const cha = /^(\d+)/.exec(resta);
+  const chb = /^(\d+)/.exec(restb);
+  const bookA = (a && a.kind === 'book') || !cha;
+  const bookB = (b && b.kind === 'book') || !chb;
+  if (bookA !== bookB) return bookA ? 1 : -1;
+  if (cha && chb && Number(cha[1]) !== Number(chb[1])) return Number(cha[1]) - Number(chb[1]);
+  return naturalCompare(ta, tb);
+}
+
+async function openNotesList() {
+  let privateNotes = [];
+  let sharedNotes = [];
+  try { privateNotes = await storage.getAllNotes(); } catch (_) { privateNotes = []; }
+  try { sharedNotes = await storage.getAllSharedNotes(); } catch (_) { sharedNotes = []; }
+
+  const sharedKeys = new Set();
+  sharedNotes.forEach(n => (n.verseKeys || []).forEach(k => sharedKeys.add(k)));
+
+  const items = [];
+  sharedNotes.forEach(n => {
+    const text = (n.text || '').trim();
+    const keys = (n.verseKeys || []).filter(Boolean);
+    if (!text && !keys.length) return;
+    keys.sort((a, b) => noteCanonRank(a) - noteCanonRank(b));
+    items.push({
+      kind: 'shared',
+      id: n.id,
+      openKey: keys[0] || '',
+      keys,
+      labels: keys.map(formatNoteRefLabel),
+      text
+    });
+  });
+  privateNotes.forEach(n => {
+    const text = (n.text || '').trim();
+    if (!text || !n.key || sharedKeys.has(n.key)) return;
+    items.push({
+      kind: 'private',
+      id: n.key,
+      openKey: n.key,
+      keys: [n.key],
+      labels: [formatNoteRefLabel(n.key)],
+      text
+    });
+  });
+  items.sort((a, b) => noteCanonRank(a.openKey) - noteCanonRank(b.openKey));
+
+  const overlay = showOverlay(`
+    <div class="panel trail-panel">
+      <div class="search-header-top">
+        <h2 class="search-title" style="margin:0">Verse notes</h2>
+        <button type="button" class="close search-close" aria-label="Close">×</button>
+      </div>
+      <input id="note-filter" class="search-box" type="search" placeholder="Filter notes" autocomplete="off" style="margin:0.5rem 0 0.4rem">
+      <p style="color:var(--text-dim);font-size:0.92em;margin:0.2rem 0 0.7rem">
+        Tap a row to open that verse and its note. Filter matches the note text and the reference.
+      </p>
+      <div id="notes-list"></div>
+    </div>
+  `);
+  $('.search-close', overlay).onclick = () => closeOverlay(overlay);
+  const el = $('#notes-list', overlay);
+  const filterBox = $('#note-filter', overlay);
+
+  function snippet(text) {
+    const one = String(text || '').replace(/\s+/g, ' ').trim();
+    if (one.length <= 140) return one;
+    return one.slice(0, 137) + '…';
+  }
+
+  function matches(item, q) {
+    if (!q) return true;
+    const hay = (item.text + ' ' + item.labels.join(' ') + ' ' + item.keys.join(' ')).toLowerCase();
+    return hay.includes(q);
+  }
+
+  async function openHit(item) {
+    const key = item.openKey;
+    closeOverlay(overlay);
+    if (!key) return;
+    await jumpToRef(key);
+    setTimeout(() => openNote(key), 120);
+  }
+
+  function renderList() {
+    const q = ((filterBox && filterBox.value) || '').trim().toLowerCase();
+    const shown = items.filter(it => matches(it, q));
+    if (!items.length) {
+      el.innerHTML = '<p style="color:var(--text-dim)">None yet. Open a verse and tap Note.</p>';
+      return;
+    }
+    if (!shown.length) {
+      el.innerHTML = '<p style="color:var(--text-dim)">No note matches</p><button type="button" id="note-filter-clear">Clear</button>';
+      const clr = $('#note-filter-clear', overlay);
+      if (clr) clr.onclick = () => { filterBox.value = ''; renderList(); };
+      return;
+    }
+    el.innerHTML = shown.map((it, i) => `
+      <button type="button" class="xref-item note-list-row" data-idx="${i}" style="width:100%;text-align:left;margin-bottom:0.45rem;min-height:52px">
+        <strong>${escapeHtml(it.labels.join(', ') || 'Note')}</strong>
+        ${it.kind === 'shared' ? '<div class="trail-src">Shared note</div>' : ''}
+        <div class="trail-src">${escapeHtml(snippet(it.text) || '(empty)')}</div>
+      </button>
+    `).join('');
+    $$('.note-list-row', overlay).forEach(btn => {
+      btn.onclick = () => openHit(shown[Number(btn.dataset.idx)]);
+    });
+  }
+
+  if (filterBox) filterBox.oninput = renderList;
+  renderList();
+  setTimeout(() => filterBox && filterBox.focus(), 80);
+}
+
+
+const SUMMARY_CHAPTER_QS = [
+  'What is the key verse in this chapter?',
+  'What happened before the key?',
+  'What happened after the key?',
+  'What is still unresolved?'
+];
+const SUMMARY_BOOK_QS = [
+  'Which chapter is the key chapter, and why?',
+  'What do the chapter summaries before it say?',
+  'What do the chapter summaries after it say?',
+  'What is the message of this book, stated from those summaries?',
+  'Who needs to read this book, and why?'
+];
+const SUMMARY_BOOK_Q = SUMMARY_BOOK_QS[4];
+
+function summaryQuestionsHtml() {
+  const lines = SUMMARY_CHAPTER_QS.map((q, i) => `<li>${escapeHtml(q)}</li>`).join('');
+  const bookLines = SUMMARY_BOOK_QS.map((q) => `<li>${escapeHtml(q)}</li>`).join('');
+  return `<div class="summary-qs">
+    <p><strong>Chapter note — these four</strong></p>
+    <ol>${lines}</ol>
+    <p><strong>Book summary — Menu → Book summary. These five, after the chapter summaries are read in order</strong></p>
+    <ol>${bookLines}</ol>
+  </div>`;
+}
+
+let minimizedSummary = null;
+
+function updateSummaryChip() {
+  const chip = document.getElementById('summary-chip');
+  if (!chip) return;
+  if (!minimizedSummary) {
+    chip.hidden = true;
+    chip.textContent = 'Summary';
+    return;
+  }
+  chip.hidden = false;
+  chip.textContent = minimizedSummary.title || 'Summary';
+}
+
+function summaryRefFromTitle(title, kind) {
+  const t = String(title || '').trim();
+  if (!t) return '';
+  if (kind === 'book') {
+    const m = summaryBookMatch(t);
+    if (m && m.meta && m.meta.name) return m.meta.name;
+    return t.replace(/\s+\d+$/, '').trim() || t;
+  }
+  return t;
+}
+
+function summaryQuestionLines(kind, ref) {
+  const qs = kind === 'book' ? SUMMARY_BOOK_QS.slice() : SUMMARY_CHAPTER_QS.slice();
+  const r = String(ref || '').trim();
+  return qs.map(q => (r ? (r + ' — ' + q) : q));
+}
+
+function summaryAnswersFromNote(note, kind) {
+  const n = kind === 'book' ? SUMMARY_BOOK_QS.length : SUMMARY_CHAPTER_QS.length;
+  const src = note && Array.isArray(note.answers) ? note.answers : [];
+  const out = [];
+  for (let i = 0; i < n; i++) out.push(src[i] == null ? '' : String(src[i]));
+  return out;
+}
+
+function joinSummaryText(lines, answers) {
+  const parts = [];
+  for (let i = 0; i < lines.length; i++) {
+    const a = String(answers[i] || '').replace(/\s+$/g, '');
+    parts.push(a ? (lines[i] + '\n' + a) : lines[i]);
+  }
+  return parts.join('\n\n');
+}
+
+function growSummaryBox(el) {
+  if (!el) return;
+  el.style.height = 'auto';
+  const next = Math.max(96, el.scrollHeight || 0);
+  el.style.height = next + 'px';
+}
+
+function readSummaryAnswerBoxes(overlay, n) {
+  const boxes = overlay.querySelectorAll('textarea.sn-answer');
+  const out = [];
+  for (let i = 0; i < n; i++) out.push(boxes[i] ? (boxes[i].value || '') : '');
+  return out;
+}
+
+function renderSummaryAnswerBoxes(overlay, kind, ref, answers) {
+  const host = $('#sn-answers', overlay);
+  if (!host) return;
+  const lines = summaryQuestionLines(kind, ref);
+  host.innerHTML = lines.map((line, i) => `
+    <p class="sn-q-label">${escapeHtml(line)}</p>
+    <textarea class="note-input sn-answer" data-idx="${i}" placeholder="Answer. No length limit.">${escapeHtml(answers[i] || '')}</textarea>
+  `).join('');
+  host.querySelectorAll('textarea.sn-answer').forEach(el => {
+    el.addEventListener('input', () => growSummaryBox(el));
+    growSummaryBox(el);
+  });
+}
+
+function refreshSummaryLabels(overlay) {
+  const title = ($('#sn-title', overlay).value || '').trim();
+  const kind = ($('#sn-kind', overlay).value || 'chapter') === 'book' ? 'book' : 'chapter';
+  const lines = summaryQuestionLines(kind, summaryRefFromTitle(title, kind));
+  overlay.querySelectorAll('.sn-q-label').forEach((el, i) => {
+    if (lines[i]) el.textContent = lines[i];
+  });
+}
+
+function captureSummaryPlace(overlay) {
+  const title = $('#sn-title', overlay);
+  const panel = overlay.querySelector('.panel');
+  const active = document.activeElement;
+  const boxes = Array.from(overlay.querySelectorAll('textarea.sn-answer'));
+  const place = {
+    field: 'answer',
+    box: 0,
+    start: 0,
+    end: 0,
+    scroll: 0,
+    titleStart: title ? title.selectionStart || 0 : 0,
+    titleEnd: title ? title.selectionEnd || 0 : 0,
+    panelScroll: panel ? panel.scrollTop || 0 : 0
+  };
+  if (active === title) {
+    place.field = 'title';
+    return place;
+  }
+  const idx = boxes.indexOf(active);
+  if (idx >= 0) {
+    place.field = 'answer';
+    place.box = idx;
+    place.start = active.selectionStart || 0;
+    place.end = active.selectionEnd || 0;
+    place.scroll = active.scrollTop || 0;
+  }
+  return place;
+}
+
+function restoreSummaryPlace(overlay, place) {
+  if (!overlay || !place) return;
+  const title = $('#sn-title', overlay);
+  const panel = overlay.querySelector('.panel');
+  const boxes = Array.from(overlay.querySelectorAll('textarea.sn-answer'));
+  if (place.field === 'title' && title) {
+    try { title.focus({ preventScroll: true }); } catch (_) { title.focus(); }
+    const tMax = title.value.length;
+    const tStart = Math.max(0, Math.min(Number(place.titleStart) || 0, tMax));
+    const tEnd = Math.max(tStart, Math.min(Number(place.titleEnd) || tStart, tMax));
+    try { title.setSelectionRange(tStart, tEnd); } catch (_) {}
+  } else if (boxes.length) {
+    const idx = Math.max(0, Math.min(Number(place.box) || 0, boxes.length - 1));
+    const note = boxes[idx];
+    try { note.focus({ preventScroll: true }); } catch (_) { note.focus(); }
+    const max = note.value.length;
+    const start = Math.max(0, Math.min(Number(place.start) || 0, max));
+    const end = Math.max(start, Math.min(Number(place.end) || start, max));
+    try { note.setSelectionRange(start, end); } catch (_) {}
+    note.scrollTop = Number(place.scroll) || 0;
+  }
+  if (panel) panel.scrollTop = Number(place.panelScroll) || 0;
+}
+
+function reopenMinimizedSummary() {
+  if (!minimizedSummary) return;
+  const note = minimizedSummary;
+  minimizedSummary = null;
+  updateSummaryChip();
+  if (note.kind === 'book') openBookSummary(note);
+  else openSummaryNoteEditor(note);
+}
+
+function chapterSummaryTitle() {
+  const book = books.find((b) => b.id === currentBookId);
+  if (!book || !currentChapter) return '';
+  return book.name + ' ' + currentChapter;
+}
+
+async function openChapterSummary() {
+  const title = chapterSummaryTitle();
+  if (!title) {
+    showAppStatus('Open a chapter first.', 'fail');
+    return;
+  }
+  let list = [];
+  try { list = await storage.getAllSummaryNotes(); } catch (_) { list = []; }
+  const found = list.find((n) => n && n.kind !== 'book' && String(n.title || '').trim().toLowerCase() === title.toLowerCase());
+  if (found && minimizedSummary && minimizedSummary.id === found.id) {
+    reopenMinimizedSummary();
+    return;
+  }
+  openSummaryNoteEditor(found || { kind: 'chapter', title, text: '' });
+}
+
+function openSummaryNoteEditor(existing) {
+  if (existing && existing.kind === 'book') {
+    openBookSummary(existing);
+    return;
+  }
+  const isNew = !existing || !existing.id;
+  const kind = 'chapter';
+  const titleValue = existing && existing.title ? existing.title : (chapterSummaryTitle() || '');
+  const legacyText = (!isNew && !Array.isArray(existing.answers))
+    ? String(existing.text || '')
+    : String((existing && existing.legacyText) || '');
+  const showLegacy = !!String(legacyText).trim();
+  const overlay = showOverlay(`
+    <div class="panel">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.6rem">
+        <h2 style="margin:0;border:none;padding:0">${isNew ? 'New summary note' : 'Edit summary note'}</h2>
+        <button type="button" class="close" style="float:none;min-width:52px;min-height:52px;font-size:1.5rem">×</button>
+      </div>
+      <label style="display:block;font-size:0.9em;color:var(--text-dim);margin-bottom:0.3rem">Title</label>
+      <input type="text" id="sn-title" class="search-box" placeholder="1 Samuel 12" value="${escapeHtml(titleValue)}" autocomplete="off" style="margin-bottom:0.35rem">
+      <p style="margin:0 0 0.4rem;color:var(--text-dim);font-size:0.88em">Question lines are locked. Type only in the box under the question you are on. No length limit.</p>
+      ${showLegacy ? `<label class="sn-legacy-label" for="sn-legacy">Earlier single note — left as one box</label>
+      <textarea class="note-input" id="sn-legacy">${escapeHtml(legacyText)}</textarea>` : ''}
+      <div id="sn-answers"></div>
+      <button type="button" id="sn-min" style="width:100%;margin-top:1rem;min-height:52px;background:var(--accent);color:#111;font-weight:600">Minimize</button>
+      <button type="button" id="sn-save" style="width:100%;margin-top:0.45rem;min-height:52px">Save</button>
+      <button type="button" id="sn-print" style="width:100%;margin-top:0.45rem;min-height:52px">Print</button>
+      <button type="button" id="sn-copy" style="width:100%;margin-top:0.45rem;min-height:52px">Copy</button>
+      ${isNew ? '' : '<button type="button" id="sn-delete" style="width:100%;margin-top:0.45rem;min-height:48px;color:var(--danger)">Delete note</button>'}
+      <button type="button" id="sn-cancel" style="width:100%;margin-top:0.45rem;min-height:48px">Cancel</button>
+    </div>
+  `);
+  const close = () => closeOverlay(overlay);
+  $('.close', overlay).onclick = close;
+  $('#sn-cancel', overlay).onclick = close;
+  const answerCache = {
+    chapter: summaryAnswersFromNote(existing, 'chapter'),
+    book: summaryAnswersFromNote(existing, 'book')
+  };
+  let paintedKind = kind;
+  function currentKind() {
+    return 'chapter';
+  }
+  function paintAnswers() {
+    const k = currentKind();
+    const title = ($('#sn-title', overlay).value || '').trim();
+    renderSummaryAnswerBoxes(overlay, k, summaryRefFromTitle(title, k), answerCache[k] || []);
+    paintedKind = k;
+  }
+  $('#sn-title', overlay).oninput = () => refreshSummaryLabels(overlay);
+  paintAnswers();
+  function liveChapterPage() {
+    const title = ($('#sn-title', overlay).value || '').trim() || chapterSummaryTitle() || 'Chapter summary';
+    const answers = readSummaryAnswerBoxes(overlay, SUMMARY_CHAPTER_QS.length);
+    const legacyEl = $('#sn-legacy', overlay);
+    return {
+      title,
+      kind: 'Chapter summary',
+      blocks: summaryBlocksFromAnswers(title, SUMMARY_CHAPTER_QS, answers, legacyEl ? legacyEl.value : legacyText)
+    };
+  }
+  $('#sn-print', overlay).onclick = () => printStudyPage(liveChapterPage());
+  $('#sn-copy', overlay).onclick = () => copyStudyPage(liveChapterPage());
+  async function readSummaryFields() {
+    const title = ($('#sn-title', overlay).value || '').trim() || 'Untitled summary';
+    const picked = currentKind();
+    const ref = summaryRefFromTitle(title, picked);
+    const lines = summaryQuestionLines(picked, ref);
+    const answers = readSummaryAnswerBoxes(overlay, lines.length);
+    const legacyEl = $('#sn-legacy', overlay);
+    const keptLegacy = legacyEl ? (legacyEl.value || '') : legacyText;
+    const joined = joinSummaryText(lines, answers);
+    const text = String(keptLegacy || '').trim()
+      ? (String(keptLegacy).replace(/\s+$/g, '') + '\n\n' + joined)
+      : joined;
+    return storage.saveSummaryNote({
+      id: existing && existing.id,
+      kind: picked,
+      title,
+      ref,
+      answers,
+      legacyText: keptLegacy,
+      text,
+      createdAt: existing && existing.createdAt
+    });
+  }
+  const minBtn = $('#sn-min', overlay);
+  minBtn.addEventListener('pointerdown', () => {
+    minBtn._place = captureSummaryPlace(overlay);
+  }, true);
+  minBtn.onclick = async () => {
+    try {
+      const place = minBtn._place || captureSummaryPlace(overlay);
+      minimizedSummary = await readSummaryFields();
+      if (minimizedSummary) minimizedSummary._place = place;
+      updateSummaryChip();
+      close();
+    } catch (_) {
+      alert('Could not save the summary note.');
+    }
+  };
+  $('#sn-save', overlay).onclick = async () => {
+    try {
+      await readSummaryFields();
+      if (minimizedSummary && existing && minimizedSummary.id === existing.id) {
+        minimizedSummary = null;
+        updateSummaryChip();
+      }
+      close();
+      openSummaryNotesList();
+    } catch (_) {
+      alert('Could not save the summary note.');
+    }
+  };
+  const del = $('#sn-delete', overlay);
+  if (del) {
+    del.onclick = async () => {
+      if (!confirm('Delete this summary note?')) return;
+      try { await storage.deleteSummaryNote(existing.id); } catch (_) {}
+      close();
+      openSummaryNotesList();
+    };
+  }
+  setTimeout(() => {
+    if (existing && existing._place) {
+      restoreSummaryPlace(overlay, existing._place);
+      setTimeout(() => restoreSummaryPlace(overlay, existing._place), 90);
+      return;
+    }
+    const first = overlay.querySelector('textarea.sn-answer');
+    const title = $('#sn-title', overlay);
+    if (title && !String(title.value || '').trim()) {
+      title.focus();
+      return;
+    }
+    if (first) first.focus();
+  }, 60);
+}
+
+
+function bookAnswersFromNote(note) {
+  const out = summaryAnswersFromNote(note, 'book');
+  if (note && Array.isArray(note.answers) && note.answers.length === 1 && !note.keyChapter) {
+    out[4] = String(note.answers[0] || '');
+    out[0] = '';
+  }
+  return out;
+}
+
+function chapterNotesForBook(notes, bookName) {
+  const map = new Map();
+  (notes || []).forEach((n) => {
+    if (!n || n.kind === 'book') return;
+    const title = String(n.title || '').trim();
+    const m = summaryBookMatch(title);
+    if (!m || !m.meta || m.meta.name !== bookName) return;
+    const rest = title.slice(m.nameLen).trim();
+    const ch = /^(\d+)/.exec(rest);
+    if (ch) map.set(Number(ch[1]), n);
+  });
+  return map;
+}
+
+function chapterNumbersForBook(book) {
+  const nums = (book && book.chapters || []).map((c) => Number(c.number)).filter((n) => n > 0);
+  nums.sort((a, b) => a - b);
+  return nums;
+}
+
+function formatChapterSummaryBlock(note, ref) {
+  if (!note) return '<p class="trail-src">Not written.</p>';
+  if (Array.isArray(note.answers)) {
+    return SUMMARY_CHAPTER_QS.map((q, i) => {
+      const a = String(note.answers[i] || '').trim();
+      return `<p class="sn-q-label">${escapeHtml(ref + ' — ' + q)}</p><p class="book-src-answer">${escapeHtml(a || '—')}</p>`;
+    }).join('');
+  }
+  const text = String(note.text || '').trim();
+  return `<p class="book-src-answer">${escapeHtml(text || '—')}</p>`;
+}
+
+async function openBookSummary(existing) {
+  let book = null;
+  if (existing && existing.title) {
+    const m = summaryBookMatch(existing.title);
+    if (m && m.meta) book = books.find((b) => b.id === m.meta.id) || { id: m.meta.id, name: m.meta.name, chapters: [] };
+  }
+  if (!book && currentBookId) book = books.find((b) => b.id === currentBookId) || null;
+  if (!book) {
+    openBookSummaryPicker();
+    return;
+  }
+  let list = [];
+  try { list = await storage.getAllSummaryNotes(); } catch (_) { list = []; }
+  let found = (existing && existing.id)
+    ? (list.find((n) => n && n.id === existing.id) || existing)
+    : list.find((n) => n && n.kind === 'book' && summaryBookMatch(n.title) && summaryBookMatch(n.title).meta.id === book.id);
+  if (found && existing && existing._place) found = Object.assign({}, found, { _place: existing._place });
+  if (found && minimizedSummary && minimizedSummary.id === found.id && !(existing && existing._place)) {
+    reopenMinimizedSummary();
+    return;
+  }
+  openBookSummaryEditor(book, found || null, list);
+}
+
+function openBookSummaryPicker() {
+  const loaded = (books || []).slice();
+  const overlay = showOverlay(`
+    <div class="panel">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.6rem">
+        <h2 style="margin:0;border:none;padding:0">Book summary</h2>
+        <button type="button" class="close" style="float:none;min-width:52px;min-height:52px;font-size:1.5rem">×</button>
+      </div>
+      <p style="color:var(--text-dim)">Open a book first, or choose a loaded book.</p>
+      <div id="bs-pick"></div>
+    </div>
+  `);
+  $('.close', overlay).onclick = () => closeOverlay(overlay);
+  const host = $('#bs-pick', overlay);
+  if (!loaded.length) {
+    host.innerHTML = '<p>No book is loaded.</p>';
+    return;
+  }
+  host.innerHTML = loaded.map((b) => `<button type="button" class="xref-item bs-pick" data-id="${escapeHtml(b.id)}" style="width:100%;text-align:left;margin-bottom:0.45rem;min-height:52px">${escapeHtml(b.name)}</button>`).join('');
+  $$('.bs-pick', overlay).forEach((btn) => {
+    btn.onclick = () => {
+      const chosen = loaded.find((b) => b.id === btn.dataset.id);
+      closeOverlay(overlay);
+      if (chosen) openBookSummary({ kind: 'book', title: chosen.name });
+    };
+  });
+}
+
+function openBookSummaryEditor(book, existing, allNotes) {
+  const bookName = book.name;
+  const isNew = !existing || !existing.id;
+  const byChapter = chapterNotesForBook(allNotes, bookName);
+  const numbers = chapterNumbersForBook(book);
+  if (!numbers.length) {
+    byChapter.forEach((_, n) => { if (!numbers.includes(n)) numbers.push(n); });
+    numbers.sort((a, b) => a - b);
+  }
+  const answers = bookAnswersFromNote(existing);
+  let keyChapter = existing && existing.keyChapter ? Number(existing.keyChapter) : 0;
+  const overlay = showOverlay(`
+    <div class="panel">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.6rem">
+        <h2 style="margin:0;border:none;padding:0">Book summary</h2>
+        <button type="button" class="close" style="float:none;min-width:52px;min-height:52px;font-size:1.5rem">×</button>
+      </div>
+      <p class="sn-q-label" style="margin-top:0">${escapeHtml(bookName)}</p>
+      <p style="margin:0 0 0.4rem;color:var(--text-dim);font-size:0.88em">Read the chapter summaries in order. Question lines are locked. Type only in the box under the question you are on. No length limit.</p>
+      <p id="bs-key" class="book-key-line"></p>
+      <div class="book-src" id="bs-src"></div>
+      <div id="sn-answers"></div>
+      <button type="button" id="sn-min" style="width:100%;margin-top:1rem;min-height:52px;background:var(--accent);color:#111;font-weight:600">Minimize</button>
+      <button type="button" id="sn-save" style="width:100%;margin-top:0.45rem;min-height:52px">Save</button>
+      <button type="button" id="bs-print" style="width:100%;margin-top:0.45rem;min-height:52px">Print book summary</button>
+      <button type="button" id="bs-copy" style="width:100%;margin-top:0.45rem;min-height:52px">Copy book summary</button>
+      <button type="button" id="bs-set-print" style="width:100%;margin-top:0.45rem;min-height:52px">Print chapter summaries</button>
+      <button type="button" id="bs-set-copy" style="width:100%;margin-top:0.45rem;min-height:52px">Copy chapter summaries</button>
+      ${isNew ? '' : '<button type="button" id="sn-delete" style="width:100%;margin-top:0.45rem;min-height:48px;color:var(--danger)">Delete note</button>'}
+      <button type="button" id="sn-cancel" style="width:100%;margin-top:0.45rem;min-height:48px">Cancel</button>
+    </div>
+  `);
+  const close = () => closeOverlay(overlay);
+  $('.close', overlay).onclick = close;
+  $('#sn-cancel', overlay).onclick = close;
+  function paintKey() {
+    const el = $('#bs-key', overlay);
+    if (!el) return;
+    el.textContent = keyChapter ? ('Key chapter: ' + bookName + ' ' + keyChapter) : 'Key chapter: not chosen';
+  }
+  function paintSource() {
+    const host = $('#bs-src', overlay);
+    if (!host) return;
+    const openCh = new Set(Array.from(host.querySelectorAll('.book-src-body:not([hidden])')).map((el) => el.dataset.ch));
+    const rows = numbers.length ? numbers : [];
+    if (!rows.length) {
+      host.innerHTML = '<p class="trail-src">No chapters loaded for this book.</p>';
+      return;
+    }
+    host.innerHTML = rows.map((n) => {
+      const note = byChapter.get(n) || null;
+      const ref = bookName + ' ' + n;
+      const state = note ? 'Summary written' : 'Not written';
+      const marked = keyChapter === n ? ' key' : '';
+      return `<section class="book-src-row${marked}">
+        <button type="button" class="book-src-open" data-ch="${n}">${escapeHtml(ref)} — ${state}</button>
+        <button type="button" class="book-src-key" data-ch="${n}">${keyChapter === n ? 'Key chapter' : 'Use as key chapter'}</button>
+        <div class="book-src-body" data-ch="${n}" ${openCh.has(String(n)) ? "" : "hidden"}>${formatChapterSummaryBlock(note, ref)}</div>
+      </section>`;
+    }).join('');
+    $$('.book-src-open', overlay).forEach((btn) => {
+      btn.onclick = () => {
+        const body = overlay.querySelector('.book-src-body[data-ch="' + btn.dataset.ch + '"]');
+        if (body) body.hidden = !body.hidden;
+      };
+    });
+    $$('.book-src-key', overlay).forEach((btn) => {
+      btn.onclick = () => {
+        keyChapter = Number(btn.dataset.ch) || 0;
+        paintKey();
+        paintSource();
+      };
+    });
+  }
+  paintKey();
+  paintSource();
+  renderSummaryAnswerBoxes(overlay, 'book', bookName, answers);
+  function liveBookPage() {
+    const boxed = readSummaryAnswerBoxes(overlay, SUMMARY_BOOK_QS.length);
+    const blocks = [];
+    if (keyChapter) blocks.push({ heading: 'Key chapter', body: bookName + ' ' + keyChapter });
+    SUMMARY_BOOK_QS.forEach((q, i) => blocks.push({ heading: bookName + ' — ' + q, body: boxed[i] || '' }));
+    return { title: bookName, kind: 'Book summary', blocks };
+  }
+  $('#bs-print', overlay).onclick = () => printStudyPage(liveBookPage());
+  $('#bs-copy', overlay).onclick = () => copyStudyPage(liveBookPage());
+  $('#bs-set-print', overlay).onclick = () => runPrint(pageBookChapterSummaries(bookName));
+  $('#bs-set-copy', overlay).onclick = () => runCopy(pageBookChapterSummaries(bookName));
+  async function readBookFields() {
+    const lines = summaryQuestionLines('book', bookName);
+    const boxed = readSummaryAnswerBoxes(overlay, lines.length);
+    const joined = joinSummaryText(lines, boxed);
+    return storage.saveSummaryNote({
+      id: existing && existing.id,
+      kind: 'book',
+      title: bookName,
+      ref: bookName,
+      keyChapter: keyChapter || '',
+      answers: boxed,
+      text: joined,
+      createdAt: existing && existing.createdAt
+    });
+  }
+  const minBtn = $('#sn-min', overlay);
+  minBtn.addEventListener('pointerdown', () => {
+    minBtn._place = captureSummaryPlace(overlay);
+  }, true);
+  minBtn.onclick = async () => {
+    try {
+      const place = minBtn._place || captureSummaryPlace(overlay);
+      minimizedSummary = await readBookFields();
+      if (minimizedSummary) minimizedSummary._place = place;
+      updateSummaryChip();
+      close();
+    } catch (_) {
+      alert('Could not save the book summary.');
+    }
+  };
+  $('#sn-save', overlay).onclick = async () => {
+    try {
+      await readBookFields();
+      if (minimizedSummary && existing && minimizedSummary.id === existing.id) {
+        minimizedSummary = null;
+        updateSummaryChip();
+      }
+      close();
+      openSummaryNotesList();
+    } catch (_) {
+      alert('Could not save the book summary.');
+    }
+  };
+  const del = $('#sn-delete', overlay);
+  if (del) {
+    del.onclick = async () => {
+      if (!confirm('Delete this book summary?')) return;
+      try { await storage.deleteSummaryNote(existing.id); } catch (_) {}
+      close();
+      openSummaryNotesList();
+    };
+  }
+  setTimeout(() => {
+    if (existing && existing._place) {
+      restoreSummaryPlace(overlay, existing._place);
+      setTimeout(() => restoreSummaryPlace(overlay, existing._place), 90);
+      return;
+    }
+    const first = overlay.querySelector('textarea.sn-answer');
+    if (first) first.focus();
+  }, 60);
+}
+
+async function openSummaryNotesList() {
+  let list = [];
+  try { list = await storage.getAllSummaryNotes(); } catch (_) { list = []; }
+  list.sort(compareSummaryNotes);
+
+  const overlay = showOverlay(`
+    <div class="panel trail-panel">
+      <div class="search-header-top">
+        <h2 class="search-title" style="margin:0">Summary notes</h2>
+        <button type="button" class="close search-close" aria-label="Close">×</button>
+      </div>
+      ${summaryQuestionsHtml()}
+      <p style="color:var(--text-dim);font-size:0.92em;margin:0.45rem 0 0.5rem">
+        Chapter notes lock the four questions, each with its own answer box. Book summary is Menu → Book summary. No length limit. Saved on this device until you delete them.
+      </p>
+      <input id="sn-filter" class="search-box" type="search" placeholder="Filter title or note" autocomplete="off" style="margin:0.2rem 0 0.4rem">
+      <button type="button" id="sn-new" style="width:100%;margin-bottom:0.7rem;min-height:52px;background:var(--accent);color:#111;font-weight:600">New summary note</button>
+      <div id="sn-list"></div>
+    </div>
+  `);
+  $('.search-close', overlay).onclick = () => closeOverlay(overlay);
+  $('#sn-new', overlay).onclick = () => {
+    closeOverlay(overlay);
+    const title = chapterSummaryTitle();
+    openSummaryNoteEditor(title ? { kind: 'chapter', title, text: '' } : null);
+  };
+  const el = $('#sn-list', overlay);
+  const filterBox = $('#sn-filter', overlay);
+
+  function snippet(text) {
+    const one = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!one) return '';
+    if (one.length <= 140) return one;
+    return one.slice(0, 137) + '…';
+  }
+
+  function matches(note, q) {
+    if (!q) return true;
+    const hay = ((note.title || '') + ' ' + (note.text || '') + ' ' + (note.kind || '')).toLowerCase();
+    return hay.includes(q);
+  }
+
+  function renderList() {
+    const q = ((filterBox && filterBox.value) || '').trim().toLowerCase();
+    const shown = list.filter(n => matches(n, q));
+    if (!list.length) {
+      el.innerHTML = '<p style="color:var(--text-dim)">None yet. A chapter note uses the four questions. The book note is written when those are done.</p>';
+      return;
+    }
+    if (!shown.length) {
+      el.innerHTML = '<p style="color:var(--text-dim)">No summary matches</p><button type="button" id="sn-filter-clear">Clear</button>';
+      const clr = $('#sn-filter-clear', overlay);
+      if (clr) clr.onclick = () => { filterBox.value = ''; renderList(); };
+      return;
+    }
+    el.innerHTML = shown.map(n => `
+      <button type="button" class="xref-item sn-row" data-id="${escapeHtml(n.id)}" style="width:100%;text-align:left;margin-bottom:0.45rem;min-height:52px">
+        <strong>${escapeHtml(n.title || 'Untitled summary')}</strong>
+        <div class="trail-src">${n.kind === 'book' ? 'Book summary' : 'Chapter summary'}</div>
+        <div class="trail-src">${escapeHtml(snippet(n.text) || '(empty)')}</div>
+      </button>
+    `).join('');
+    $$('.sn-row', overlay).forEach(btn => {
+      btn.onclick = () => {
+        const rec = list.find(n => n.id === btn.dataset.id);
+        closeOverlay(overlay);
+        if (rec && rec.kind === 'book') openBookSummary(rec);
+        else openSummaryNoteEditor(rec || { id: btn.dataset.id });
+      };
+    });
+  }
+
+  if (filterBox) filterBox.oninput = renderList;
+  renderList();
+}
+
+// ---------- General notes (titled, not tied to a verse) ----------
+function openGeneralNoteEditor(existing) {
+  const isNew = !existing || !existing.id;
+  const overlay = showOverlay(`
+    <div class="panel">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.6rem">
+        <h2 style="margin:0;border:none;padding:0">${isNew ? 'New general note' : 'Edit general note'}</h2>
+        <button type="button" class="close" style="float:none;min-width:52px;min-height:52px;font-size:1.5rem">×</button>
+      </div>
+      <label style="display:block;font-size:0.9em;color:var(--text-dim);margin-bottom:0.3rem">Title</label>
+      <input type="text" id="gn-title" class="search-box" placeholder="Name this note" value="${escapeHtml(existing && existing.title ? existing.title : '')}" autocomplete="off" style="margin-bottom:0.7rem">
+      <label style="display:block;font-size:0.9em;color:var(--text-dim);margin-bottom:0.3rem">Note</label>
+      <textarea class="note-input" id="gn-text" placeholder="Your notes stay on this device only…">${escapeHtml(existing && existing.text ? existing.text : '')}</textarea>
+      ${noteImagesMarkup()}
+      <button type="button" id="gn-save" style="width:100%;margin-top:1rem;min-height:52px;background:var(--accent);color:#111;font-weight:600">Save</button>
+      <button type="button" id="gn-print" style="width:100%;margin-top:0.45rem;min-height:52px">Print</button>
+      <button type="button" id="gn-copy" style="width:100%;margin-top:0.45rem;min-height:52px">Copy</button>
+      ${isNew ? '' : '<button type="button" id="gn-delete" style="width:100%;margin-top:0.45rem;min-height:48px;color:var(--danger)">Delete note</button>'}
+      <button type="button" id="gn-cancel" style="width:100%;margin-top:0.45rem;min-height:48px">Cancel</button>
+    </div>
+  `);
+  const gnImgs = mountNoteImages(overlay, existing && existing.imageIds);
+  const close = () => closeOverlay(overlay);
+  async function liveGeneralPage() {
+    return pageGeneralNote({
+      title: ($('#gn-title', overlay).value || '').trim() || 'Untitled note',
+      text: $('#gn-text', overlay).value || '',
+      imageIds: gnImgs.getIds()
+    });
+  }
+  $('#gn-print', overlay).onclick = async () => printStudyPage(await liveGeneralPage());
+  $('#gn-copy', overlay).onclick = async () => copyStudyPage(await liveGeneralPage());
+  $('.close', overlay).onclick = close;
+  $('#gn-cancel', overlay).onclick = close;
+  $('#gn-save', overlay).onclick = async () => {
+    const title = ($('#gn-title', overlay).value || '').trim() || 'Untitled note';
+    const text = $('#gn-text', overlay).value || '';
+    try {
+      await storage.saveGeneralNote({
+        id: existing && existing.id,
+        title,
+        text,
+        imageIds: gnImgs.getIds(),
+        createdAt: existing && existing.createdAt
+      });
+      close();
+      openGeneralNotesList();
+    } catch (_) {
+      alert('Could not save the note.');
+    }
+  };
+  const del = $('#gn-delete', overlay);
+  if (del) {
+    del.onclick = async () => {
+      if (!confirm('Delete this general note?')) return;
+      try {
+        try { await storage.deleteNoteImages(existing.imageIds || []); } catch (_) {}
+        await storage.deleteGeneralNote(existing.id);
+      } catch (_) {}
+      close();
+      openGeneralNotesList();
+    };
+  }
+  setTimeout(() => {
+    const t = $('#gn-title', overlay);
+    if (t) t.focus();
+  }, 80);
+}
+
+async function openGeneralNotesList() {
+  let list = [];
+  try { list = await storage.getAllGeneralNotes(); } catch (_) { list = []; }
+  list.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+
+  const overlay = showOverlay(`
+    <div class="panel trail-panel">
+      <div class="search-header-top">
+        <h2 class="search-title" style="margin:0">General notes</h2>
+        <button type="button" class="close search-close" aria-label="Close">×</button>
+      </div>
+      <input id="gn-filter" class="search-box" type="search" placeholder="Filter title or note" autocomplete="off" style="margin:0.5rem 0 0.4rem">
+      <p style="color:var(--text-dim);font-size:0.92em;margin:0.2rem 0 0.7rem">
+        Title plus body are searched. These notes are not tied to a verse.
+      </p>
+      <button type="button" id="gn-new" style="width:100%;margin-bottom:0.7rem;min-height:52px;background:var(--accent);color:#111;font-weight:600">New note</button>
+      <div id="gn-list"></div>
+    </div>
+  `);
+  $('.search-close', overlay).onclick = () => closeOverlay(overlay);
+  $('#gn-new', overlay).onclick = () => {
+    closeOverlay(overlay);
+    openGeneralNoteEditor(null);
+  };
+  const el = $('#gn-list', overlay);
+  const filterBox = $('#gn-filter', overlay);
+
+  function snippet(text) {
+    const one = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!one) return '';
+    if (one.length <= 140) return one;
+    return one.slice(0, 137) + '…';
+  }
+
+  function matches(note, q) {
+    if (!q) return true;
+    const hay = ((note.title || '') + ' ' + (note.text || '')).toLowerCase();
+    return hay.includes(q);
+  }
+
+  function renderList() {
+    const q = ((filterBox && filterBox.value || '')).trim().toLowerCase();
+    const shown = list.filter(n => matches(n, q));
+    if (!list.length) {
+      el.innerHTML = '<p style="color:var(--text-dim)">None yet. Tap New note and give it a title.</p>';
+      return;
+    }
+    if (!shown.length) {
+      el.innerHTML = '<p style="color:var(--text-dim)">No note matches</p><button type="button" id="gn-filter-clear">Clear</button>';
+      const clr = $('#gn-filter-clear', overlay);
+      if (clr) clr.onclick = () => { filterBox.value = ''; renderList(); };
+      return;
+    }
+    el.innerHTML = shown.map(n => `
+      <button type="button" class="xref-item gn-row" data-id="${escapeHtml(n.id)}" style="width:100%;text-align:left;margin-bottom:0.45rem;min-height:52px">
+        <strong>${escapeHtml(n.title || 'Untitled note')}</strong>
+        ${snippet(n.text) ? `<div class="trail-src">${escapeHtml(snippet(n.text))}</div>` : ''}
+      </button>
+    `).join('');
+    $$('.gn-row', overlay).forEach(btn => {
+      btn.onclick = () => {
+        const rec = list.find(x => x.id === btn.dataset.id);
+        closeOverlay(overlay);
+        openGeneralNoteEditor(rec || { id: btn.dataset.id });
+      };
+    });
+  }
+
+  if (filterBox) filterBox.oninput = renderList;
+  renderList();
+  setTimeout(() => filterBox && filterBox.focus(), 80);
+}
+
+
+function compareSemver(a, b) {
+  const pa = String(a || '').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || '').split('.').map((n) => parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da > db) return 1;
+    if (da < db) return -1;
+  }
+  return 0;
+}
+
+async function applyShellUpdate() {
+  try {
+    if (window.caches) {
+      const keys = await caches.keys();
+      await Promise.all(keys.filter((k) => String(k).startsWith('kjv-study-')).map((k) => caches.delete(k)));
+    }
+    if ('serviceWorker' in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      for (const r of regs) {
+        try { await r.update(); } catch (_) {}
+        if (r.waiting) r.waiting.postMessage({ type: 'SKIP_WAITING' });
+      }
+    }
+  } catch (_) {}
+  location.reload();
+}
+
+async function checkForAppUpdate() {
+  const status = showOverlay(`
+    <div class="panel">
+      <button class="close" type="button">×</button>
+      <h2>Check for update</h2>
+      <p id="upd-msg">This device is v${APP_VERSION}. Asking the site for a newer app file…</p>
+      <p style="font-size:0.9em;color:var(--text-dim)">Study data (notes, highlights, imported KJV) stays on this device. Only app files update.</p>
+    </div>
+  `);
+  $('.close', status).onclick = () => closeOverlay(status);
+  const msg = $('#upd-msg', status);
+
+  try {
+    const resp = await fetch('./version.json?t=' + Date.now(), { cache: 'no-store' });
+    if (!resp.ok) throw new Error('Could not read version.json (' + resp.status + ')');
+    const data = await resp.json();
+    const remote = String((data && data.version) || '').trim();
+    if (!remote) throw new Error('version.json has no version');
+
+    if (compareSemver(remote, APP_VERSION) > 0) {
+      msg.innerHTML = 'Site has <strong>v' + remote + '</strong>. This device has <strong>v' + APP_VERSION + '</strong>.';
+      const go = document.createElement('button');
+      go.type = 'button';
+      go.style.cssText = 'width:100%;margin-top:0.8rem;min-height:52px';
+      go.textContent = 'Update now';
+      go.onclick = () => {
+        if (!confirm('Update this device from v' + APP_VERSION + ' to v' + remote + '? Notes and imported Bible text stay here.')) return;
+        msg.textContent = 'Updating app files…';
+        applyShellUpdate();
+      };
+      msg.parentNode.appendChild(go);
+      return;
+    }
+
+    msg.innerHTML = 'This device already has the latest app on the site: <strong>v' + APP_VERSION + '</strong>.';
+  } catch (err) {
+    const offline = (typeof navigator !== 'undefined' && navigator.onLine === false);
+    msg.innerHTML = (offline
+      ? 'Need an internet connection to check the site.'
+      : 'Could not check. Connect and try again.') +
+      '<br><span style="font-size:0.9em;color:var(--text-dim)">' +
+      String(err.message || err) + '</span>';
+  }
+}
+
 // ---------- Menu (Import, Settings, About) ----------
 function openMenu() {
   const overlay = showOverlay(`
@@ -3335,6 +6416,11 @@ function openMenu() {
         <h2 style="margin:0;border:none;padding:0">Menu</h2>
         <button type="button" class="close" style="float:none;min-width:52px;min-height:52px;font-size:1.5rem">×</button>
       </div>
+      <button type="button" id="menu-notes" style="width:100%;margin-bottom:0.5rem;min-height:52px">Verse notes</button>
+      <button type="button" id="menu-general-notes" style="width:100%;margin-bottom:0.5rem;min-height:52px">General notes</button>
+      <button type="button" id="menu-summary-notes" style="width:100%;margin-bottom:0.5rem;min-height:52px">Summary notes</button>
+      <button type="button" id="menu-book-summary" style="width:100%;margin-bottom:0.5rem;min-height:52px">Book summary</button>
+      <button type="button" id="menu-print-copy" style="width:100%;margin-bottom:0.5rem;min-height:52px">Print or copy</button>
       <button type="button" id="menu-chains" style="width:100%;margin-bottom:0.5rem;min-height:52px">Chains</button>
       <button type="button" id="menu-help" style="width:100%;margin-bottom:0.5rem;min-height:52px">Help / How to use</button>
       <button type="button" id="menu-export" style="width:100%;margin-bottom:0.5rem;min-height:52px">Export study data</button>
@@ -3346,12 +6432,19 @@ function openMenu() {
       <button type="button" id="menu-import-nt" style="width:100%;margin-bottom:0.5rem;min-height:52px">Import New Testament (JSON)</button>
       <button type="button" id="menu-import" style="width:100%;margin-bottom:0.5rem;min-height:52px">Import Book (JSON)</button>
       <button type="button" id="menu-settings" style="width:100%;margin-bottom:0.5rem;min-height:52px">Settings</button>
+      <button type="button" id="menu-check-update" style="width:100%;margin-bottom:0.5rem;min-height:52px">Check for update</button>
+      <button type="button" id="menu-force-refresh" style="width:100%;margin-bottom:0.5rem;min-height:52px">Force refresh app</button>
       <button type="button" id="menu-about" style="width:100%;margin-bottom:0.5rem;min-height:52px">About / Privacy</button>
       <button type="button" id="menu-lock" style="width:100%;margin-bottom:0.5rem;min-height:52px">Lock app (require password)</button>
       <button type="button" id="menu-clear-sample" style="width:100%;margin-bottom:0.5rem;min-height:52px;color:var(--danger)">Remove sample book</button>
     </div>
   `);
   $('.close', overlay).onclick = () => closeOverlay(overlay);
+  $('#menu-notes', overlay).onclick = () => { closeOverlay(overlay); openNotesList(); };
+  $('#menu-general-notes', overlay).onclick = () => { closeOverlay(overlay); openGeneralNotesList(); };
+  $('#menu-summary-notes', overlay).onclick = () => { closeOverlay(overlay); openSummaryNotesList(); };
+  $('#menu-book-summary', overlay).onclick = () => { closeOverlay(overlay); openBookSummary(); };
+  $('#menu-print-copy', overlay).onclick = () => { closeOverlay(overlay); openPrintCopyMenu(); };
   $('#menu-chains', overlay).onclick = () => { closeOverlay(overlay); openSavedChainsList(); };
   $('#menu-help', overlay).onclick = () => { closeOverlay(overlay); openHelp(); };
   $('#menu-export', overlay).onclick = () => { closeOverlay(overlay); doExportData(); };
@@ -3359,10 +6452,11 @@ function openMenu() {
   $('#menu-import-lex', overlay).onclick = () => { closeOverlay(overlay); openImportLexicon(); };
   $('#menu-import-tsk', overlay).onclick = () => { closeOverlay(overlay); openImportTsk(); };
   $('#menu-import-topics', overlay).onclick = () => { closeOverlay(overlay); openImportTopics(); };
-  $('#menu-import-ot', overlay).onclick = () => { closeOverlay(overlay); openBookNav(); };
-  $('#menu-import-nt', overlay).onclick = () => { closeOverlay(overlay); openBookNav(); };
+  $('#menu-import-ot', overlay).onclick = () => { closeOverlay(overlay); openBookNav({ importTestament: 'OT' }); };
+  $('#menu-import-nt', overlay).onclick = () => { closeOverlay(overlay); openBookNav({ importTestament: 'NT' }); };
   $('#menu-import', overlay).onclick = () => { closeOverlay(overlay); openImport(); };
   $('#menu-settings', overlay).onclick = () => { closeOverlay(overlay); openSettings(); };
+  $('#menu-check-update', overlay).onclick = () => { closeOverlay(overlay); checkForAppUpdate(); };
   $('#menu-about', overlay).onclick = () => { closeOverlay(overlay); openAbout(); };
   $('#menu-force-refresh', overlay).onclick = async () => {
     closeOverlay(overlay);
@@ -3709,6 +6803,30 @@ async function loadCrossRefsForBook(bookId, bookName) {
   return count;
 }
 
+async function loadCrossRefsForLoadedBooks() {
+  const existing = await storage.getTskPack();
+  let verses = (existing && existing.verses) ? existing.verses : null;
+  if (!verses || !Object.keys(verses).length) {
+    const resp = await fetch('./crossrefs-kjv-tsk.json', { cache: 'force-cache' });
+    if (!resp.ok) throw new Error('Could not reach the cross-reference file.');
+    const json = await resp.json();
+    if (!json || !json.verses) throw new Error('invalid file');
+    verses = json.verses;
+  }
+  const loadedBooks = (existing && Array.isArray(existing.loadedBooks)) ? existing.loadedBooks.slice() : [];
+  for (const book of books) {
+    if (!book || !book.id || bible.isSampleBook(book)) continue;
+    if (!loadedBooks.includes(book.id)) loadedBooks.push(book.id);
+  }
+  await storage.saveTskPack({
+    source: (existing && existing.source) || 'CrossReferences.org / TSK',
+    version: (existing && existing.version) || 1,
+    verses,
+    loadedBooks
+  });
+  return loadedBooks.length;
+}
+
 async function openImportTopics() {
   const existing = await storage.getTopicsPack().catch(() => null);
   const n = packTopicCount(existing);
@@ -3936,11 +7054,71 @@ function bindOccClicks(overlay) {
 }
 
 /**
- * Tap-a-word (v6.27.0)
- * 1) KJV 1611 English sense first when the English is the trap
- * 2) this word in this book, then this word in the whole loaded KJV
- * 3) Strong's second (if lexicon imported)
+ * Tap-a-word (v6.61.0)
+ * The Strong's number is the tag under this word in this verse.
+ * Same-number hits follow. The English spelling is never used to pick a number.
  */
+let strongsPackPromise = null;
+function loadStrongsPacks() {
+  if (!strongsPackPromise) {
+    strongsPackPromise = Promise.all([
+      fetch('./strongs-align.json').then(r => r.ok ? r.json() : null).catch(() => null),
+      fetch('./strongs-gloss.json').then(r => r.ok ? r.json() : null).catch(() => null)
+    ]).then(([align, gloss]) => {
+      const byNum = new Map();
+      const verses = (align && align.verses) || {};
+      for (const [key, spec] of Object.entries(verses)) {
+        if (!spec) continue;
+        for (const part of String(spec).split(',')) {
+          const cut = part.indexOf(':');
+          if (cut < 0) continue;
+          const index = +part.slice(0, cut);
+          for (const id of part.slice(cut + 1).split('+')) {
+            if (!id) continue;
+            if (!byNum.has(id)) byNum.set(id, []);
+            byNum.get(id).push({ key, index });
+          }
+        }
+      }
+      return { verses, byNum, gloss: (gloss && gloss.entries) || {}, ok: !!(align && align.verses) };
+    });
+  }
+  return strongsPackPromise;
+}
+
+function wordIndexAt(text, start) {
+  if (!Number.isFinite(start)) return -1;
+  const re = /[A-Za-z][A-Za-z']*/g;
+  let i = 0;
+  let m;
+  while ((m = re.exec(text))) {
+    if (m.index === start) return i;
+    i++;
+  }
+  return -1;
+}
+
+function wordAtIndex(text, index) {
+  const re = /[A-Za-z][A-Za-z']*/g;
+  let i = 0;
+  let m;
+  while ((m = re.exec(text || ''))) {
+    if (i === index) return m[0];
+    i++;
+  }
+  return '';
+}
+
+function tagsAt(spec, index) {
+  if (!spec || index < 0) return [];
+  for (const part of String(spec).split(',')) {
+    const cut = part.indexOf(':');
+    if (cut < 0) continue;
+    if (+part.slice(0, cut) === index) return part.slice(cut + 1).split('+').filter(Boolean);
+  }
+  return [];
+}
+
 async function openWordStudy(word, verseKey, startOffset) {
   const clean = (word || '').trim();
   if (!clean) return;
@@ -3956,32 +7134,8 @@ async function openWordStudy(word, verseKey, startOffset) {
   const bookMeta = currentBookId ? books.find(b => b.id === currentBookId) : null;
   const bookName = bookMeta ? bookMeta.name : (currentBookId || 'this book');
 
-  function listsHtml(label, occ) {
-    const bookListHtml = occ.bookHits.length
-      ? occButtons(occ.bookHits)
-      : `<p style="font-size:0.9em;color:var(--text-dim)">No hits in ${escapeHtml(bookName)} (loaded text).</p>`;
-    const otherListHtml = occ.otherHits.length
-      ? occButtons(occ.otherHits)
-      : `<p style="font-size:0.9em;color:var(--text-dim)">No other loaded-KJV hits.</p>`;
-    return `
-    <div class="word-occ-block">
-      <p class="word-occ-head">${escapeHtml(label)} in ${escapeHtml(bookName)}
-        <span class="word-occ-count">${occ.bookCount}</span></p>
-      ${bookListHtml}
-      ${occ.bookCount > occ.bookHits.length ? `<p class="word-occ-more">Showing ${occ.bookHits.length} of ${occ.bookCount}</p>` : ''}
-    </div>
-    <div class="word-occ-block">
-      <p class="word-occ-head">${escapeHtml(label)} in the whole KJV (loaded)
-        <span class="word-occ-count">${occ.otherCount}</span></p>
-      ${otherListHtml}
-      ${occ.otherCount > occ.otherHits.length ? `<p class="word-occ-more">Showing ${occ.otherHits.length} of ${occ.otherCount}</p>` : ''}
-    </div>`;
-  }
-
   let englishBlock = '';
-  let listsBlock = '';
   let title = clean;
-
   if (unit) {
     title = unit.phrase;
     englishBlock = `<div class="kjv-english-note">
@@ -3989,66 +7143,99 @@ async function openWordStudy(word, verseKey, startOffset) {
          <div class="kjv-english-word">“${escapeHtml(unit.phrase)}”</div>
          <div class="kjv-english-sense">${escapeHtml(unit.sense)}</div>
        </div>`;
-    const phraseOcc = bible.searchWordOccurrences(unit.query, books, currentBookId, 24);
-    listsBlock = listsHtml(unit.phrase, phraseOcc);
-    const wordOcc = bible.searchWordOccurrences(clean, books, currentBookId, 12);
-    listsBlock += `<p class="word-occ-head" style="margin-top:1rem">This word only: ${escapeHtml(clean)}</p>` + listsHtml(clean, wordOcc);
-  } else {
-    if (eng) {
-      englishBlock = `<div class="kjv-english-note">
+  } else if (eng) {
+    englishBlock = `<div class="kjv-english-note">
          <div class="kjv-english-label">KJV English</div>
          <div class="kjv-english-word">“${escapeHtml(clean)}”</div>
          <div class="kjv-english-sense">${escapeHtml(eng.sense)}</div>
        </div>`;
-    }
-    listsBlock = listsHtml(clean, bible.searchWordOccurrences(clean, books, currentBookId, 24));
   }
 
-  const pack = await storage.getLexiconPack();
+  const packs = await loadStrongsPacks();
+  const wordIndex = wordIndexAt(verseText, startOffset);
+  const spec = (packs.verses && verseKey) ? packs.verses[verseKey] : '';
+  const ids = packs.ok ? tagsAt(spec, wordIndex) : [];
+  let dictQuery = ids[0] || '';
+
+  function sameNumberHtml(id) {
+    const hits = packs.byNum.get(id) || [];
+    const bookHits = [];
+    const otherHits = [];
+    for (const hit of hits) {
+      if (hit.key === verseKey && hit.index === wordIndex) continue;
+      const parsed = bible.parseKey(hit.key);
+      const book = books.find(b => b.id === parsed.bookId);
+      if (!book) continue;
+      const text = bible.getVerseText(books, parsed.bookId, parsed.chapter, parsed.verse) || '';
+      const surface = wordAtIndex(text, hit.index) || id;
+      const row = {
+        key: hit.key,
+        bookName: book.name,
+        chapter: parsed.chapter,
+        verse: parsed.verse,
+        snippet: surface
+      };
+      if (parsed.bookId === currentBookId) bookHits.push(row);
+      else otherHits.push(row);
+    }
+    bookHits.sort((a, b) => noteCanonRank(a.key) - noteCanonRank(b.key));
+    otherHits.sort((a, b) => noteCanonRank(a.key) - noteCanonRank(b.key));
+    const show = (list) => list.length
+      ? occButtons(list.slice(0, 12))
+      : `<p style="font-size:0.9em;color:var(--text-dim)">No other loaded hits.</p>`;
+    return `
+      <div class="word-occ-block">
+        <p class="word-occ-head">${escapeHtml(id)} in ${escapeHtml(bookName)}
+          <span class="word-occ-count">${bookHits.length}</span></p>
+        ${show(bookHits)}
+        ${bookHits.length > 12 ? `<p class="word-occ-more">Showing 12 of ${bookHits.length}</p>` : ''}
+      </div>
+      <div class="word-occ-block">
+        <p class="word-occ-head">${escapeHtml(id)} in the loaded KJV
+          <span class="word-occ-count">${otherHits.length}</span></p>
+        ${show(otherHits)}
+        ${otherHits.length > 12 ? `<p class="word-occ-more">Showing 12 of ${otherHits.length}</p>` : ''}
+      </div>`;
+  }
+
+  function entryHtml(id) {
+    const e = packs.gloss[id] || {};
+    const lemma = e.lemma ? escapeHtml(e.lemma) : '';
+    const xlit = e.xlit ? escapeHtml(e.xlit) : '';
+    const pron = e.pron ? escapeHtml(e.pron) : '';
+    const outline = e.outline ? escapeHtml(e.outline) : '';
+    const gloss = e.gloss ? escapeHtml(e.gloss) : '';
+    return `
+      <div class="strongs-second">
+        <p style="font-weight:600;margin:0 0 0.35rem">This word in this verse</p>
+        <div style="font-weight:700;font-size:1.15em;color:var(--accent);margin-bottom:0.25rem">${escapeHtml(id)}
+          ${lemma ? `<span style="color:var(--text);font-weight:500"> ${lemma}</span>` : ''}
+        </div>
+        ${xlit || pron ? `<div style="font-size:0.95em;color:var(--text-dim);margin-bottom:0.35rem">${xlit}${pron && xlit ? ' · ' : ''}${pron}${e.pos ? ' · ' + escapeHtml(e.pos) : ''}</div>` : ''}
+        ${outline ? `<div style="line-height:1.5;margin:0 0 0.45rem;white-space:pre-wrap">${outline}</div>` : ''}
+        ${gloss ? `<div style="font-size:0.9em;color:var(--text-dim);line-height:1.45">Strong's one-line gloss: ${gloss}</div>` : ''}
+        <p style="font-size:0.85em;color:var(--text-dim);margin:0.45rem 0 0.2rem">Other verses below are this number, not the English spelling.</p>
+      </div>
+      ${sameNumberHtml(id)}`;
+  }
+
   let strongsBlock = '';
-  if (!pack || !pack.entries) {
+  let listsBlock = '';
+  if (!packs.ok) {
     strongsBlock = `
       <div class="strongs-second">
         <p style="font-weight:600;margin:0 0 0.35rem">Strong’s</p>
-        <p style="font-size:0.9em;color:var(--text-dim);margin:0 0 0.6rem">Not installed. English note and word lists still work offline.</p>
-        <button type="button" id="strong-import-now" style="width:100%;min-height:52px">Import Dictionary</button>
+        <p style="line-height:1.55;margin:0">The verse-tag pack did not load. This spelling was not used to guess a number.</p>
+      </div>`;
+  } else if (!ids.length) {
+    strongsBlock = `
+      <div class="strongs-second">
+        <p style="font-weight:600;margin:0 0 0.35rem">Strong’s</p>
+        <p style="line-height:1.55;margin:0">No Strong's number is tagged under this word in this verse. It is not guessed from the spelling “${escapeHtml(clean)}”.</p>
       </div>`;
   } else {
-    const hits = await storage.searchLexicon(clean);
-    let best = hits[0] || null;
-    if (hits.length > 1) {
-      const lower = clean.toLowerCase();
-      const exact = hits.find(h => {
-        const kjv = (h.kjv || '').toLowerCase();
-        return kjv.split(/[,;/\s]+/).some(w => w === lower);
-      });
-      if (exact) best = exact;
-    }
-    if (!best) {
-      strongsBlock = `
-        <div class="strongs-second">
-          <p style="font-weight:600;margin:0 0 0.35rem">Strong’s</p>
-          <p style="line-height:1.55;margin:0 0 0.6rem">No Strong's entry found for “${escapeHtml(clean)}”.</p>
-          <button type="button" id="strong-open-dict" style="width:100%;min-height:52px">Open Dictionary</button>
-        </div>`;
-    } else {
-      const lemma = best.lemma ? escapeHtml(best.lemma) : '';
-      const xlit = best.xlit ? escapeHtml(best.xlit) : '';
-      const pron = best.pron ? escapeHtml(best.pron) : '';
-      const gloss = best.gloss ? escapeHtml(best.gloss) : '';
-      const kjv = best.kjv ? escapeHtml(best.kjv) : '';
-      strongsBlock = `
-        <div class="strongs-second">
-          <p style="font-weight:600;margin:0 0 0.35rem">Strong’s</p>
-          <div style="font-weight:700;font-size:1.15em;color:var(--accent);margin-bottom:0.25rem">${escapeHtml(best.id)}
-            ${lemma ? `<span style="color:var(--text);font-weight:500"> ${lemma}</span>` : ''}
-          </div>
-          ${xlit || pron ? `<div style="font-size:0.95em;color:var(--text-dim);margin-bottom:0.35rem">${xlit}${pron && xlit ? ' · ' : ''}${pron}</div>` : ''}
-          ${gloss ? `<div style="line-height:1.5;margin-bottom:0.35rem">${gloss}</div>` : ''}
-          ${kjv ? `<div style="font-size:0.9em;color:var(--text-dim)">KJV: ${kjv}</div>` : ''}
-          ${hits.length > 1 ? `<p style="font-size:0.85em;color:var(--text-dim);margin-top:0.4rem">${hits.length} related entries — showing best match.</p>` : ''}
-        </div>`;
-    }
+    strongsBlock = ids.map(entryHtml).join('');
+    listsBlock = '';
   }
 
   const hasStart = Number.isFinite(startOffset) && startOffset >= 0 && verseKey;
@@ -4080,7 +7267,7 @@ async function openWordStudy(word, verseKey, startOffset) {
   const importBtn = $('#strong-import-now', overlay);
   if (importBtn) importBtn.onclick = () => { closeOverlay(overlay); openImportLexicon(); };
   const dictBtn = $('#strong-open-dict', overlay);
-  if (dictBtn) dictBtn.onclick = () => { closeOverlay(overlay); openDictionary(clean); };
+  if (dictBtn) dictBtn.onclick = () => { closeOverlay(overlay); openDictionary(dictQuery || clean); };
 
   const markBtn = $('#strong-mark-btn', overlay);
   if (markBtn && hasStart) {
@@ -4105,7 +7292,7 @@ async function openVerseSuggestions(key) {
   const parsed = bible.parseKey(key);
   const text = bible.getVerseText(books, parsed.bookId, parsed.chapter, parsed.verse);
   if (!text) return;
-  const spans = analyze.suggestWordSpans(text);
+  const spans = analyze.suggestWordSpans(text, parsed.bookId);
 
   document.querySelectorAll('.suggest-empty-note').forEach(n => n.remove());
 
@@ -4117,7 +7304,7 @@ async function openVerseSuggestions(key) {
     if (verseEl) {
       const note = document.createElement('div');
       note.className = 'suggest-empty-note';
-      note.textContent = 'No word-level suggestions here. Nothing to keep. Your highlights are unchanged.';
+      note.textContent = analyze.explainNoSuggestion(bible.getVerseText(books, parsed.bookId, parsed.chapter, parsed.verse) || '');
       verseEl.appendChild(note);
     }
     return;
@@ -4127,14 +7314,19 @@ async function openVerseSuggestions(key) {
     key,
     items: spans.map(s => ({ ...s, keep: true }))
   };
+  colorSession = { key, sense: null, mode: "suggest", selectedStart: null };
   const main = document.getElementById('main');
   const scrollTop = main ? main.scrollTop : 0;
+  pauseChromeHide(600);
   await renderChapter(currentBookId, currentChapter, { preserveScroll: scrollTop });
+  pauseChromeHide(600);
 }
 
 function mountSuggestBar(main) {
   const old = document.getElementById('suggest-bar');
   if (old) old.remove();
+  // Step 2: suggestions use the color tray. Do not also mount the old bar.
+  if (colorSession && colorSession.mode === "suggest") return;
   if (!verseSuggestPreview || !verseSuggestPreview.key) return;
   const parsed = bible.parseKey(verseSuggestPreview.key);
   if (parsed.bookId !== currentBookId || parsed.chapter !== currentChapter) return;
@@ -4153,7 +7345,7 @@ function mountSuggestBar(main) {
       <button type="button" id="sug-keep" ${kept.length ? '' : 'disabled'}>Keep</button>
       <button type="button" id="sug-clear">Clear</button>
     </div>
-    <p class="suggest-bar-hint">Tap a faint word to drop it before Keep. Speech frames only — not the whole verse.</p>
+    <p class="suggest-bar-hint">Tap a faint word to drop it before Keep. Reason is why that span is painted — not a lesson.</p>
   `;
   main.appendChild(bar);
 
@@ -4284,14 +7476,127 @@ function openContext() {
   if (closeBtn) closeBtn.onclick = () => closeOverlay(overlay);
 }
 
-// ---------- Research / Commentary (bible.helloao.org – Adam Clarke + Tyndale) ----------
+// ---------- Research / Commentary (bible.helloao.org) ----------
 const COMMENTARY_SOURCES = [
   { id: "adam-clarke", label: "Adam Clarke", short: "Clarke" },
+  { id: "jamieson-fausset-brown", label: "Jamieson-Fausset-Brown", short: "JFB" },
   { id: "tyndale", label: "Tyndale Open Study Notes", short: "Tyndale" }
 ];
 
+/*
+  helloao Clarke catalog (GET /api/c/adam-clarke/books.json) lists NUM and does
+  not list DEU. Every Clarke NUM chapter payload was fetched and checked:
+
+    NUM 1–34  introduction is Deuteronomy N (Clarke heading “Deu N:…”, no verse notes)
+    NUM 35–36 introduction and verse notes are Numbers
+
+  So Clarke Deuteronomy notes live in the NUM slot. Clarke Numbers 1–34 are not
+  on this feed. Tyndale lists both NUM and DEU and files each book under its
+  own code. Research must not scan the whole note text for book names — that
+  counted cross-references and hid Tyndale (and labeled it as Clarke).
+*/
+const CLARKE_INTRO_BOOK = {
+  gen: "GEN", exo: "EXO", lev: "LEV", num: "NUM",
+  deu: "DEU", deut: "DEU", jos: "JOS", jdg: "JDG", judg: "JDG"
+};
+
+function commentaryFetchBook(sourceId, apiBook) {
+  if (sourceId === "adam-clarke" && apiBook === "DEU") return "NUM";
+  return apiBook;
+}
+
+function clarkeHeadingBook(data) {
+  const intro = String(((data || {}).chapter || {}).introduction || "");
+  const m = intro.match(/\b(Gen|Exo|Lev|Num|Deu|Deut|Jos|Jdg|Judg)\b/i);
+  if (!m) return null;
+  return CLARKE_INTRO_BOOK[m[1].toLowerCase()] || null;
+}
+
+function clarkePayloadMatchesRequest(apiBook, fetchBook, data) {
+  const heading = clarkeHeadingBook(data);
+  if (!heading) return true;
+  if (apiBook === "DEU" && fetchBook === "NUM" && heading === "DEU") return true;
+  return heading === apiBook;
+}
 
 
+
+
+const THEME_STOP = new Set(("a an the and or of to in on at by for from with as is be was were are not but if then so this that these those it its he his him she her they them their ye you your we our us which who what when where why how also even unto into upon over under after before among between out up down all any no nor such than there here shall will may can one two").split(" "));
+
+function themeContextLabel() {
+  const bookMeta = bible.CANONICAL_BOOKS.find(b => b.id === currentBookId);
+  const bookName = bookMeta ? bookMeta.name : (currentBookId || "—");
+  const verse = getNearestVerseKey();
+  let verseBit = "";
+  if (verse) {
+    try {
+      const p = bible.parseKey(verse);
+      if (p && p.verse) verseBit = ":" + p.verse;
+    } catch (_) {}
+  }
+  return currentBookId ? `${bookName} ${currentChapter}${verseBit}` : "no chapter open";
+}
+
+function themeSeedWords(raw) {
+  const words = String(raw || "").toLowerCase().match(/[a-z']{3,}/g) || [];
+  const out = [];
+  const seen = new Set();
+  for (const w of words) {
+    if (THEME_STOP.has(w) || seen.has(w)) continue;
+    if (/theolog|signific|meaning|motif|weight|loaded|passage|verse|every|around|direction|question|rewrite|sloppy|sermon|application|incidental|geography|weather/.test(w)) continue;
+    seen.add(w);
+    out.push(w);
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+
+function improveThemeQuestion(raw, contextLabel) {
+  const q = String(raw || "").replace(/\s+/g, " ").trim();
+  if (!q) return { improved: "", prompt: "", note: "Type a short theme first. The question box stays yours." };
+  const hasTheo = /theolog|significan|mean(ing)?|motif|weight|loaded/i.test(q);
+  const hasList = /list|passage|verse/i.test(q);
+  const parts = [`Context: ${contextLabel}.`];
+  if (!hasTheo) {
+    parts.push(`Theme: ${q}.`);
+    parts.push("KJV passages where this carries theological weight, not mere geography, weather, or incidental mention.");
+  } else {
+    parts.push(q.endsWith(".") ? q : q + ".");
+  }
+  if (!hasList) parts.push("List verses first. One short reason each. No sermon. No application. Mark weak hits.");
+  parts.push("If this question is sloppy, rewrite it once, then answer the rewrite.");
+  const note = "Prompt built below. Your theme text was not replaced.";
+  return { improved: q, prompt: parts.join(" "), note };
+}
+
+function buildGrokThemePrompt(question, contextLabel, seedSummary) {
+  const q = String(question || "").trim();
+  const lines = [
+    "KJV only.",
+    "Where I am: " + contextLabel + ".",
+    q ? "Question: " + q : "Question: (none yet).",
+    "Return a working list: reference + why it belongs. Drop or mark weak hits.",
+    "Do not write a sermon. Do not invent application."
+  ];
+  if (seedSummary) lines.push("Local whole-word inventory from loaded books (not theology by itself): " + seedSummary);
+  lines.push("If this question is sloppy, rewrite it once, then answer the rewrite.");
+  return lines.join("\n");
+}
+
+function parseThemeRefList(raw) {
+  const parts = String(raw || "").split(/[\n;,]+/).map(s => s.trim()).filter(Boolean);
+  const rows = [];
+  const seen = new Set();
+  for (const part of parts) {
+    const bit = part.replace(/^[-*•]\s*/, "").replace(/\s+[—–-]\s+.*$/, "").trim();
+    const parsed = parseUserRef(bit) || parseUserRef((bit.match(/^[1-3]?\s*[A-Za-z]+\s+\d+\s*:\s*\d+/) || [""])[0]);
+    if (!parsed || seen.has(parsed.key)) continue;
+    seen.add(parsed.key);
+    rows.push(parsed);
+  }
+  return rows;
+}
 
 async function openResearch() {
   if (!currentBookId || !currentChapter) {
@@ -4303,6 +7608,14 @@ async function openResearch() {
   const bookName = bookMeta ? bookMeta.name : currentBookId;
 
   let preferred = localStorage.getItem("kjv-research-source") || "tyndale";
+  if (reopenResearchTheme) {
+    preferred = "theme";
+    reopenResearchTheme = false;
+  }
+  if (reopenResearchPlaces) {
+    preferred = "places";
+    reopenResearchPlaces = false;
+  }
 
   function scrollKey(src) {
     return `${src}:${currentBookId}:${currentChapter}`;
@@ -4339,12 +7652,18 @@ async function openResearch() {
             style="background:${s.id === preferred ? "var(--accent)" : "var(--bg)"};color:${s.id === preferred ? "#111" : "var(--text)"}">
             ${s.short}
           </button>`).join("")}
+        <button type="button" class="research-src" data-id="theme"
+          style="background:var(--bg);color:var(--text)">Theme</button>
+        <button type="button" class="research-src" data-id="places"
+          style="background:${preferred === "places" ? "var(--accent)" : "var(--bg)"};color:${preferred === "places" ? "#111" : "var(--text)"}">Places</button>
+        <button type="button" class="research-src" data-id="people"
+          style="background:var(--bg);color:var(--text)">People</button>
       </div>
       <div id="research-status" class="research-status">Loading…</div>
       <div id="research-body" class="research-body"></div>
       <p class="research-footer">
-        Sources: public-domain / CC via <a href="https://bible.helloao.org" target="_blank" rel="noopener">bible.helloao.org</a>.
-        Place in notes is remembered.
+        Commentary: public-domain / CC via <a href="https://bible.helloao.org" target="_blank" rel="noopener">bible.helloao.org</a>.
+        Places tab: Theographic + map in this panel. Place in notes is remembered.
       </p>
     </div>
   `);
@@ -4414,7 +7733,487 @@ async function openResearch() {
     requestAnimationFrame(() => tryRestore(0));
   }
 
+  async function showPlacesPanel() {
+    if (bodyHasContent && bodyEl && activeSource !== "places") {
+      saveScrollPos(activeSource, bodyEl.scrollTop);
+    }
+    activeSource = "places";
+    try { localStorage.setItem("kjv-research-source", "places"); } catch (_) {}
+    overlay.querySelectorAll(".research-src").forEach(btn => {
+      const active = btn.dataset.id === "places";
+      btn.style.background = active ? "var(--accent)" : "var(--bg)";
+      btn.style.color = active ? "#111" : "var(--text)";
+    });
+    statusEl.textContent = "Places · loading this chapter…";
+    bodyEl.innerHTML = `
+      <p class="theme-ctx"><strong>Reading from:</strong> ${escapeHtml(bookName)} ${currentChapter}</p>
+      <p class="theme-step">Find a place</p>
+      <div class="places-search-row">
+        <input type="search" id="places-q" class="places-q" placeholder="Haran, Canaan, Damascus…" autocomplete="off">
+        <button type="button" id="places-go">Search</button>
+      </div>
+      <div id="places-results" class="places-results"></div>
+      <p class="theme-step">This chapter</p>
+      <button type="button" id="places-picture">Chapter picture</button>
+      <div id="places-chapter">Loading chapter places…</div>
+      <div id="places-detail" class="places-detail" hidden></div>
+      <p class="research-note" style="margin-top:1rem">Data: Theographic via bible.helloao.org (CC BY-SA). Map tiles: OpenStreetMap. Uncertain sites: OpenBible.info Geocoding.</p>
+    `;
+    bodyHasContent = true;
+
+    const qEl = $("#places-q", overlay);
+    const resultsEl = $("#places-results", overlay);
+    const chapterEl = $("#places-chapter", overlay);
+    const detailEl = $("#places-detail", overlay);
+    const pictureBtn = $("#places-picture", overlay);
+    if (pictureBtn) {
+      if (!chapterPicture()) pictureBtn.setAttribute("hidden", "");
+      else pictureBtn.onclick = () => openChapterPicture();
+    }
+
+    function renderPlaceButtons(list, emptyText) {
+      if (!list || !list.length) return `<p class="theme-note">${escapeHtml(emptyText)}</p>`;
+      return list.map((p) => {
+        const verses = Array.isArray(p.verses) && p.verses.length
+          ? ` · vv. ${p.verses.join(", ")}`
+          : (p.numberOfReferences ? ` · ${p.numberOfReferences} refs` : "");
+        const kind = p.featureType ? escapeHtml(p.featureType) : "";
+        return `<button type="button" class="place-hit" data-id="${escapeHtml(p.id)}" data-name="${escapeHtml(p.name || "")}">
+          <strong>${escapeHtml(p.kjvName || p.name || p.id)}</strong>
+          <span>${kind}${verses}</span>
+        </button>`;
+      }).join("");
+    }
+
+    async function showPlaceDetail(placeId, fallbackName) {
+      detailEl.hidden = false;
+      detailEl.innerHTML = `<p class="theme-note">Loading ${escapeHtml(fallbackName || placeId)}…</p>`;
+      detailEl.scrollIntoView({ block: "nearest" });
+      try {
+        const data = await theoFetchJson(THEO_API + "/places/" + encodeURIComponent(placeId) + ".json");
+        const p = data.place || {};
+        const name = p.kjvName || p.name || fallbackName || placeId;
+        const lat = Number(p.latitude);
+        const lon = Number(p.longitude);
+        const hasCoord = Number.isFinite(lat) && Number.isFinite(lon);
+        const desc = Array.isArray(p.description) ? p.description.join(" ") : (p.description || "");
+        detailEl.innerHTML = `
+          <h3 class="places-detail-title">${escapeHtml(name)}</h3>
+          <p class="theme-note">${escapeHtml(p.featureType || "Place")}${hasCoord ? " · " + lat.toFixed(4) + ", " + lon.toFixed(4) : " · no coordinates"}</p>
+          <button type="button" id="places-full-btn" class="places-full-btn">Open full map</button>
+          ${desc ? `<p class="research-note">${escapeHtml(desc)}</p>` : ""}
+        `;
+        const fullBtn = $("#places-full-btn", overlay);
+        if (fullBtn) fullBtn.onclick = () => openPlaceMapScreen(p);
+        openPlaceMapScreen(p);
+      } catch (err) {
+        detailEl.innerHTML = `<p class="theme-note">Could not load that place. Check the connection and try again.</p>`;
+      }
+    }
+
+    function bindHits(root) {
+      root.querySelectorAll(".place-hit").forEach((btn) => {
+        btn.onclick = () => showPlaceDetail(btn.dataset.id, btn.dataset.name);
+      });
+    }
+
+    async function runSearch() {
+      const q = (qEl.value || "").trim().toLowerCase();
+      if (q.length < 2) {
+        resultsEl.innerHTML = `<p class="theme-note">Type at least two letters.</p>`;
+        return;
+      }
+      resultsEl.innerHTML = `<p class="theme-note">Searching…</p>`;
+      try {
+        const all = await loadTheoPlacesIndex();
+        const hits = all.filter((p) => {
+          const n = String(p.name || "").toLowerCase();
+          const k = String(p.kjvName || "").toLowerCase();
+          const id = String(p.id || "").toLowerCase();
+          return n.includes(q) || k.includes(q) || id.includes(q);
+        }).slice(0, 40);
+        resultsEl.innerHTML = renderPlaceButtons(hits, "No place name matched.");
+        bindHits(resultsEl);
+      } catch (err) {
+        resultsEl.innerHTML = `<p class="theme-note">Search needs internet the first time (places index).</p>`;
+      }
+    }
+
+    $("#places-go", overlay).onclick = runSearch;
+    qEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        runSearch();
+      }
+    });
+
+    try {
+      const chap = await theoFetchJson(THEO_API + "/" + encodeURIComponent(apiBook) + "/" + currentChapter + ".json");
+      const places = (chap.chapter && chap.chapter.places) || [];
+      const coords = places.map(placeCoords).filter(Boolean);
+      const shared = coords.length >= 2 && coords.every((c) => sameMapPoint(c, coords[0]));
+      chapterEl.innerHTML = chapterWalkHtml(places) + renderPlaceButtons(places, "No named places in this chapter’s Theographic file.");
+      bindHits(chapterEl);
+      statusEl.textContent = !places.length
+        ? "Places · none listed for this chapter. Use Search."
+        : shared
+          ? ("Places · " + places.length + " in this chapter. Shared map point — no walk distance in the file.")
+          : ("Places · " + places.length + " in this chapter. Tap one for map and notes.");
+      loadTheoPlacesIndex().catch(() => {});
+    } catch (err) {
+      chapterEl.innerHTML = `<p class="theme-note">Could not load chapter places. Internet is required the first time. Then Search still works if the index loaded.</p>`;
+      statusEl.textContent = "Places · chapter list unavailable.";
+    }
+    restoreScroll("places");
+  }
+
+  async function showPeoplePanel() {
+    if (bodyHasContent && bodyEl && activeSource !== "people") {
+      saveScrollPos(activeSource, bodyEl.scrollTop);
+    }
+    activeSource = "people";
+    try { localStorage.setItem("kjv-research-source", "people"); } catch (_) {}
+    overlay.querySelectorAll(".research-src").forEach(btn => {
+      const active = btn.dataset.id === "people";
+      btn.style.background = active ? "var(--accent)" : "var(--bg)";
+      btn.style.color = active ? "#111" : "var(--text)";
+    });
+    statusEl.textContent = "People · Theographic names in this chapter";
+    bodyEl.innerHTML = '<p class="theme-note">Loading people for this chapter…</p>';
+    bodyHasContent = true;
+    try {
+      const url = THEO_API + '/' + apiBook + '/' + currentChapter + '.json';
+      const data = await theoFetchJson(url);
+      const people = (data && data.chapter && Array.isArray(data.chapter.people)) ? data.chapter.people : [];
+      if (!people.length) {
+        bodyEl.innerHTML = '<p class="theme-note">No named people listed for this chapter in Theographic.</p>';
+        return;
+      }
+      bodyEl.innerHTML = people.map((p) => {
+        const verses = Array.isArray(p.verses) ? p.verses.slice(0, 24).join(', ') : '';
+        return `<div class="search-result people-row">
+          <span class="ref">${escapeHtml(p.name || p.id || 'Person')}</span>
+          ${p.gender ? `<div class="theme-hit-text">${escapeHtml(p.gender)}</div>` : ''}
+          ${verses ? `<div class="theme-hit-text">Verses ${escapeHtml(String(verses))}</div>` : ''}
+        </div>`;
+      }).join('');
+    } catch (err) {
+      bodyEl.innerHTML = `<p class="theme-note">Could not load people (needs internet the first time). ${escapeHtml(String(err.message || err))}</p>`;
+    }
+  }
+
+  async function showThemePanel() {
+    if (bodyHasContent && bodyEl && activeSource !== "theme") {
+      saveScrollPos(activeSource, bodyEl.scrollTop);
+    }
+    activeSource = "theme";
+    try { localStorage.setItem("kjv-research-source", "theme"); } catch (_) {}
+    overlay.querySelectorAll(".research-src").forEach(btn => {
+      const active = btn.dataset.id === "theme";
+      btn.style.background = active ? "var(--accent)" : "var(--bg)";
+      btn.style.color = active ? "#111" : "var(--text)";
+    });
+    const ctx = themeContextLabel();
+    const savedQ = localStorage.getItem("kjv-theme-question") || "";
+    const savedPrompt = localStorage.getItem("kjv-theme-prompt") || "";
+    const savedPaste = localStorage.getItem("kjv-theme-paste") || "";
+    statusEl.textContent = "Theme · do the numbered steps. Clear starts the next theme.";
+    bodyEl.innerHTML = `
+      <div class="theme-toolbar">
+        <p class="theme-ctx"><strong>Reading from:</strong> ${escapeHtml(ctx)}</p>
+        <button type="button" id="theme-clear" class="theme-clear">Clear theme</button>
+        <button type="button" id="theme-save-dossier">Save dossier</button>
+        <button type="button" id="theme-open-dossiers">Open saved</button>
+      </div>
+      <ol class="theme-recipe">
+        <li>Type short theme words in the box.</li>
+        <li>Tap <strong>Scan KJV</strong>.</li>
+        <li>Tap a hit to peek. Stay here, or Open chapter (← Back returns to Theme).</li>
+        <li>Optional: <strong>Build prompt</strong> → <strong>Copy prompt</strong> → paste Grok’s list below.</li>
+        <li>Tap <strong>Show pasted refs</strong>, peek those the same way.</li>
+      </ol>
+      <p class="theme-lead">Done with this motif? Tap <strong>Clear theme</strong> before you start the next one.</p>
+
+      <p class="theme-step">1 · Type the theme</p>
+      <textarea id="theme-q" class="theme-q" rows="2" placeholder="e.g. east west">${escapeHtml(savedQ)}</textarea>
+      <p id="theme-improve-note" class="theme-note"></p>
+
+      <p class="theme-step">2 · Scan KJV</p>
+      <div class="theme-actions">
+        <button type="button" id="theme-hits">Scan KJV</button>
+      </div>
+      <div id="theme-peek" class="theme-peek" hidden></div>
+      <div id="theme-hits-box" class="theme-hits"></div>
+
+      <p class="theme-step">3 · Peek a verse <span class="theme-step-hint">(tap a hit above — panel stays open)</span></p>
+
+      <p class="theme-step">4 · Optional Grok prompt</p>
+      <div class="theme-actions">
+        <button type="button" id="theme-improve">Build prompt</button>
+        <button type="button" id="theme-copy">Copy prompt</button>
+      </div>
+      <pre id="theme-prompt" class="theme-prompt"${savedPrompt ? "" : " hidden"}>${escapeHtml(savedPrompt)}</pre>
+
+      <p class="theme-step">5 · Paste Grok’s verse list</p>
+      <textarea id="theme-paste" class="theme-q" rows="3" placeholder="Genesis 3:24, Numbers 2:3, Ezekiel 10:19">${escapeHtml(savedPaste)}</textarea>
+      <button type="button" id="theme-open-list" class="theme-open-list">Show pasted refs</button>
+      <div id="theme-paste-list"></div>
+    `;
+    bodyHasContent = true;
+
+    const qEl = $("#theme-q", overlay);
+    const noteEl = $("#theme-improve-note", overlay);
+    const promptEl = $("#theme-prompt", overlay);
+    const hitsBox = $("#theme-hits-box", overlay);
+    const pasteEl = $("#theme-paste", overlay);
+    const pasteList = $("#theme-paste-list", overlay);
+    const peekEl = $("#theme-peek", overlay);
+
+    function persistThemeFields() {
+      try {
+        localStorage.setItem("kjv-theme-question", (qEl.value || "").trim());
+        localStorage.setItem("kjv-theme-paste", (pasteEl.value || "").trim());
+        localStorage.setItem("kjv-theme-prompt", (promptEl.textContent || "").trim());
+      } catch (_) {}
+    }
+
+    function verseCardHtml(key, label, snippet) {
+      return `<div class="search-result theme-hit" data-key="${escapeHtml(key)}">
+        <span class="ref">${escapeHtml(label)}</span>
+        ${snippet ? `<div class="theme-hit-text">${escapeHtml(snippet)}</div>` : ""}
+      </div>`;
+    }
+
+    function textForKey(key) {
+      try {
+        const p = bible.parseKey(key);
+        if (!p) return "";
+        return bible.getVerseText(books, p.bookId, p.chapter, p.verse) || "";
+      } catch (_) { return ""; }
+    }
+
+    function labelForKey(key) {
+      try {
+        const p = bible.parseKey(key);
+        if (!p) return key;
+        const meta = bible.CANONICAL_BOOKS.find(b => b.id === p.bookId);
+        return `${meta ? meta.name : p.bookId} ${p.chapter}:${p.verse}`;
+      } catch (_) { return key; }
+    }
+
+    function showPeek(key) {
+      const label = labelForKey(key);
+      const text = textForKey(key);
+      const loaded = !!text;
+      peekEl.hidden = false;
+      peekEl.innerHTML = `
+        <div class="theme-peek-head">
+          <strong>${escapeHtml(label)}</strong>
+          <button type="button" class="theme-peek-x" aria-label="Close peek">×</button>
+        </div>
+        <p class="theme-peek-text">${loaded ? escapeHtml(text) : "Book is not loaded. Import it to read the verse here."}</p>
+        <div class="theme-peek-actions">
+          <button type="button" id="theme-peek-stay">Stay in Theme</button>
+          <button type="button" id="theme-peek-open">Open chapter</button>
+          <button type="button" id="theme-peek-trail">Add to trail</button>
+        </div>
+      `;
+      peekEl.scrollIntoView({ block: "nearest" });
+      $(".theme-peek-x", peekEl).onclick = () => { peekEl.hidden = true; peekEl.innerHTML = ""; };
+      $("#theme-peek-stay", peekEl).onclick = () => { peekEl.hidden = true; peekEl.innerHTML = ""; };
+      $("#theme-peek-trail", peekEl).onclick = () => {
+        trailPush(key, "theme");
+        noteEl.textContent = label + " added to trail. Theme panel stayed open.";
+      };
+      $("#theme-peek-open", peekEl).onclick = async () => {
+        persistThemeFields();
+        if (currentBookId) {
+          const main = document.getElementById("main");
+          const book = books.find(b => b.id === currentBookId);
+          const originLabel = book ? `${book.name} ${currentChapter}` : `${currentBookId} ${currentChapter}`;
+          navStack.push({
+            bookId: currentBookId,
+            chapter: currentChapter,
+            verseKey: getNearestVerseKey() || null,
+            scrollTop: main ? main.scrollTop : 0,
+            label: "Theme · " + originLabel,
+            reopenTheme: true
+          });
+          updateNavBackButton();
+        }
+        closeOverlay(overlay);
+        await jumpToRef(key);
+      };
+    }
+
+    async function inventorySummary() {
+      const seeds = themeSeedWords(qEl.value);
+      if (!seeds.length) return { text: "", html: "<p class='theme-note'>Need a theme word first (east, west, glory…).</p>" };
+      const blocks = [];
+      const summaryBits = [];
+      for (const seed of seeds) {
+        const rows = await bible.searchBooks(seed, books);
+        summaryBits.push(seed + " ×" + rows.length);
+        const cap = rows.slice(0, 30);
+        const list = cap.map(r => verseCardHtml(r.key, `${r.bookName} ${r.chapter}:${r.verse}`, r.snippet)).join("");
+        blocks.push(`<p class="subject-section-label">${escapeHtml(seed)} · ${rows.length} in loaded books${rows.length > 30 ? " (showing 30)" : ""}</p>${list || "<p class='theme-note'>No whole-word hits.</p>"}`);
+      }
+      return { text: summaryBits.join("; "), html: blocks.join("") };
+    }
+
+    function bindHitClicks(container) {
+      $$(".theme-hit", container).forEach(row => {
+        row.onclick = () => {
+          persistThemeFields();
+          showPeek(row.dataset.key);
+        };
+      });
+    }
+
+    $("#theme-improve", overlay).onclick = () => {
+      persistThemeFields();
+      const r = improveThemeQuestion(qEl.value, ctx);
+      noteEl.textContent = r.note;
+      if (r.prompt) {
+        promptEl.hidden = false;
+        promptEl.textContent = r.prompt;
+      }
+      persistThemeFields();
+    };
+
+    $("#theme-hits", overlay).onclick = async () => {
+      persistThemeFields();
+      hitsBox.innerHTML = "<p class='theme-note'>Scanning loaded books…</p>";
+      const inv = await inventorySummary();
+      hitsBox.innerHTML = inv.html;
+      bindHitClicks(hitsBox);
+      noteEl.textContent = "Tap a hit to peek at the verse without leaving Theme.";
+    };
+
+    $("#theme-copy", overlay).onclick = async () => {
+      persistThemeFields();
+      const inv = await inventorySummary();
+      const built = (promptEl.textContent || "").trim() || buildGrokThemePrompt(qEl.value, ctx, inv.text);
+      promptEl.hidden = false;
+      promptEl.textContent = built;
+      const ok = await copyText(built);
+      noteEl.textContent = ok
+        ? "Prompt copied. Paste it to Grok. Bring the verse list back to step 5."
+        : "Could not copy. Select the prompt text.";
+      persistThemeFields();
+    };
+
+    $("#theme-open-list", overlay).onclick = () => {
+      persistThemeFields();
+      const rows = parseThemeRefList(pasteEl.value);
+      if (!rows.length) {
+        pasteList.innerHTML = "<p class='theme-note'>No recognizable refs (use Genesis 3:24 or gen.3.24).</p>";
+        return;
+      }
+      pasteList.innerHTML = rows.map(r => verseCardHtml(r.key, r.label, textForKey(r.key))).join("");
+      bindHitClicks(pasteList);
+      noteEl.textContent = "Tap a pasted ref to peek. Open chapter only if you want the full page.";
+    };
+
+    $("#theme-clear", overlay).onclick = () => {
+      qEl.value = "";
+      pasteEl.value = "";
+      promptEl.textContent = "";
+      promptEl.hidden = true;
+      hitsBox.innerHTML = "";
+      pasteList.innerHTML = "";
+      peekEl.hidden = true;
+      peekEl.innerHTML = "";
+      noteEl.textContent = "Cleared. Step 1: type the next theme.";
+      try {
+        localStorage.removeItem("kjv-theme-question");
+        localStorage.removeItem("kjv-theme-paste");
+        localStorage.removeItem("kjv-theme-prompt");
+      } catch (_) {}
+      qEl.focus();
+    };
+
+    function loadDossiers() {
+      try { return JSON.parse(localStorage.getItem('kjv-theme-dossiers') || '[]'); }
+      catch (_) { return []; }
+    }
+    function saveDossiers(list) {
+      try { localStorage.setItem('kjv-theme-dossiers', JSON.stringify(list.slice(0, 40))); } catch (_) {}
+    }
+    const saveDos = $('#theme-save-dossier', overlay);
+    if (saveDos) {
+      saveDos.onclick = () => {
+        persistThemeFields();
+        const title = (qEl.value || '').trim() || 'Untitled theme';
+        const list = loadDossiers();
+        list.unshift({
+          id: 'td_' + Date.now().toString(36),
+          title,
+          question: (qEl.value || '').trim(),
+          prompt: (promptEl.textContent || '').trim(),
+          paste: (pasteEl.value || '').trim(),
+          context: ctx,
+          savedAt: new Date().toISOString()
+        });
+        saveDossiers(list);
+        noteEl.textContent = 'Saved dossier: ' + title;
+        showAppStatus('Theme dossier saved on this device.', 'ok');
+      };
+    }
+    const openDos = $('#theme-open-dossiers', overlay);
+    if (openDos) {
+      openDos.onclick = () => {
+        const list = loadDossiers();
+        if (!list.length) {
+          noteEl.textContent = 'No saved dossiers yet.';
+          return;
+        }
+        hitsBox.innerHTML = list.map((d) =>
+          `<div class="search-result dossier-row" data-id="${escapeHtml(d.id)}">
+            <span class="ref">${escapeHtml(d.title)}</span>
+            <div class="theme-hit-text">${escapeHtml(d.context || '')}</div>
+          </div>`
+        ).join('');
+        $$('.dossier-row', hitsBox).forEach((row) => {
+          row.onclick = () => {
+            const d = list.find((x) => x.id === row.dataset.id);
+            if (!d) return;
+            qEl.value = d.question || '';
+            pasteEl.value = d.paste || '';
+            promptEl.textContent = d.prompt || '';
+            promptEl.hidden = !d.prompt;
+            persistThemeFields();
+            noteEl.textContent = 'Loaded dossier: ' + (d.title || '');
+          };
+        });
+      };
+    }
+
+    qEl.addEventListener("blur", persistThemeFields);
+    pasteEl.addEventListener("blur", persistThemeFields);
+
+    if (savedPaste.trim()) {
+      const rows = parseThemeRefList(savedPaste);
+      if (rows.length) {
+        pasteList.innerHTML = rows.map(r => verseCardHtml(r.key, r.label, textForKey(r.key))).join("");
+        bindHitClicks(pasteList);
+      }
+    }
+  }
+
   async function loadSource(sourceId) {
+    if (sourceId === "theme") {
+      await showThemePanel();
+      return;
+    }
+    if (sourceId === "places") {
+      await showPlacesPanel();
+      return;
+    }
+    if (sourceId === "people") {
+      await showPeoplePanel();
+      return;
+    }
     // Save previous source position only if we actually had content on screen
     if (bodyHasContent && bodyEl) {
       saveScrollPos(activeSource, bodyEl.scrollTop);
@@ -4422,6 +8221,7 @@ async function openResearch() {
     activeSource = sourceId;
     preferred = sourceId;
     localStorage.setItem("kjv-research-source", sourceId);
+    try { localStorage.setItem("kjv-research-notes-source", sourceId); } catch (_) {}
     bodyHasContent = false;
 
     overlay.querySelectorAll(".research-src").forEach(btn => {
@@ -4433,7 +8233,8 @@ async function openResearch() {
     statusEl.textContent = "Loading…";
     bodyEl.innerHTML = "";
 
-    const cacheKey = `${sourceId}:${apiBook}:${currentChapter}`;
+    const fetchBook = commentaryFetchBook(sourceId, apiBook);
+    const cacheKey = `c3:${sourceId}:${apiBook}:${currentChapter}`;
     let data = null;
     let fromCache = false;
 
@@ -4447,7 +8248,7 @@ async function openResearch() {
 
     if (!data) {
       try {
-        const url = `https://bible.helloao.org/api/c/${sourceId}/${apiBook}/${currentChapter}.json`;
+        const url = `https://bible.helloao.org/api/c/${sourceId}/${fetchBook}/${currentChapter}.json`;
         const resp = await fetch(url, { mode: "cors" });
         if (!resp.ok) {
           if (resp.status === 404) {
@@ -4458,11 +8259,6 @@ async function openResearch() {
           throw new Error(`HTTP ${resp.status}`);
         }
         data = await resp.json();
-        try {
-          await storage.saveCachedCommentary(cacheKey, { payload: data, sourceId, book: apiBook, chapter: currentChapter });
-        } catch (e) {
-          console.warn("Could not cache commentary", e);
-        }
       } catch (err) {
         console.error(err);
         statusEl.textContent = "Could not load commentary.";
@@ -4470,6 +8266,22 @@ async function openResearch() {
           <p style="font-size:0.9em;color:var(--text-dim)">${escapeHtml(String(err.message || err))}</p>`;
         return;
       }
+    }
+
+    if (sourceId === "adam-clarke" && !clarkePayloadMatchesRequest(apiBook, fetchBook, data)) {
+      const heading = clarkeHeadingBook(data) || "another book";
+      statusEl.textContent = "Clarke notes for this chapter are not on this feed.";
+      bodyEl.innerHTML = `<p style="color:var(--text-dim)">Adam Clarke’s <strong>Numbers</strong> notes for chapter ${escapeHtml(String(currentChapter))} are not in the free feed (the NUM/${currentChapter} file is ${escapeHtml(heading)}). Nothing was cached. Use <strong>JFB</strong> or <strong>Tyndale</strong> for this chapter.</p>`;
+      bodyHasContent = true;
+      return;
+    }
+
+    try {
+      if (!fromCache) {
+        await storage.saveCachedCommentary(cacheKey, { payload: data, sourceId, book: apiBook, chapter: currentChapter });
+      }
+    } catch (e) {
+      console.warn("Could not cache commentary", e);
     }
 
     const srcLabel = (COMMENTARY_SOURCES.find(s => s.id === sourceId) || {}).label || sourceId;
@@ -4500,9 +8312,43 @@ async function openResearch() {
         </div>`;
       }
     }
-    bodyEl.innerHTML = html || `<p style="color:var(--text-dim)">No content.</p>`;
+    const pinKey = getNearestVerseKey();
+    const pinVerse = pinKey ? (bible.parseKey(pinKey).verse || currentChapter) : null;
+    bodyEl.innerHTML = `<div class="research-tools">
+        <input type="search" id="research-find" placeholder="Find in this note" autocomplete="off">
+        <span id="research-find-count"></span>
+      </div>` + (html || `<p style="color:var(--text-dim)">No content.</p>`);
     bodyHasContent = true;
-    restoreScroll(sourceId);
+    const findInput = $('#research-find', overlay);
+    if (findInput) {
+      findInput.oninput = () => {
+        const q = (findInput.value || '').trim().toLowerCase();
+        const notes = $$('.research-note, .research-intro', bodyEl);
+        let hits = 0;
+        notes.forEach((el) => {
+          const hay = (el.textContent || '').toLowerCase();
+          const on = q.length >= 2 && hay.includes(q);
+          el.classList.toggle('research-find-hit', on);
+          if (on) hits++;
+        });
+        const countEl = $('#research-find-count', overlay);
+        if (countEl) countEl.textContent = q.length >= 2 ? (hits + ' hit' + (hits === 1 ? '' : 's')) : '';
+      };
+    }
+    if (pinVerse) {
+      const target = bodyEl.querySelector('.research-verse[data-verse="' + pinVerse + '"]');
+      if (target) {
+        statusEl.textContent = (statusEl.textContent || '') + ' · pinned to verse ' + pinVerse;
+        setTimeout(() => {
+          try { target.scrollIntoView({ block: 'start' }); } catch (_) {}
+          target.classList.add('research-pinned');
+        }, 80);
+      } else {
+        restoreScroll(sourceId);
+      }
+    } else {
+      restoreScroll(sourceId);
+    }
   }
 
   overlay.querySelectorAll(".research-src").forEach(btn => {
@@ -4521,35 +8367,70 @@ function openHelp() {
       </div>
       <div style="line-height:1.65;font-size:1.02em">
         <p style="margin-bottom:1rem"><strong>Which Bible text am I reading?</strong><br>
-        The built-in sample is <strong>public-domain KJV</strong> (Genesis 1–2 only).<br>
-        To use the full free KJV (or any compatible public-domain text): prepare a JSON file of the book(s), then Menu → <strong>Import Book (JSON)</strong>.<br>
-        Highlights and notes are stored by verse reference (e.g. gen.1.1). They stay when you replace or add text for the same book/chapter/verse numbers.</p>
+        The first-run sample is public-domain KJV Genesis 1–2.<br>
+        Full KJV is already in this app folder. Use the banner, Books, or Menu → <strong>Import Old Testament / New Testament</strong> to load every missing book. That does not touch your notes.<br>
+        Per-book <strong>Import Book (JSON)</strong> is only for your own extra file.<br>
+        Highlights and notes stay by verse reference (e.g. gen.1.1) when you replace text for the same numbers.</p>
 
+        <p style="margin-bottom:1rem"><strong>Color tray</strong><br>
+        Color opens a tray and leaves it open. Select words, tap a color, select the next group, tap a color. Same color or a different one. Done closes the tray. A tap with no words selected does not paint the verse.</p>
+
+        <p style="margin-bottom:1rem"><strong>Color precision</strong><br>
+        Color and Analyze paint a speech frame (<em>God said</em>, <em>Jesus saith</em>) when that is the subject — not the whole quote. Tap a color chip for the saved span, Unpaint, or Shrink speech colors to frames. Bare <em>spirit / beast / serpent</em> ask for a sense first. Holy Spirit paints yellow, Antichrist figure paints pink, and Satan paints grey. The other choice leaves the word unpainted. Review by color lists the painted words.</p>
+        <p style="margin-bottom:1rem"><strong>Verse tools</strong><br>
+        Each verse keeps a compact row: colored dots if a note, cross-ref, chain, or color is stored. Tap <strong>Tools</strong> for Analyze, Color, Note, Cross-refs, Chains, and Then-Now. Tap a green/color dot to open that tool directly.</p>
         <p style="margin-bottom:1rem"><strong>Color a few words (segment)</strong><br>
         1. Long-press the verse and drag to select only the words you want.<br>
         2. Lift your finger (keep the selection visible a moment).<br>
-        3. Tap <strong>Color</strong> → choose color → <strong>Apply Color</strong>.<br>
+        3. Tap <strong>Tools</strong> → <strong>Color</strong> → choose color → <strong>Apply Color</strong>.<br>
         The app remembers the selection even after the blue highlight disappears on phones.</p>
 
         <p style="margin-bottom:1rem"><strong>Shared notes</strong><br>
         Note → type → add other refs (gen.1.3 or Genesis 1:3) → Add links → Save Note.</p>
 
+        <p style="margin-bottom:1rem"><strong>Find your verse notes</strong><br>
+        Menu → <strong>Verse notes</strong>. Filter matches the note text and the verse reference.
+        Tap a row to open that verse and the note. Shared notes appear once with every linked verse listed.</p>
+
+        <p style="margin-bottom:1rem"><strong>General notes</strong><br>
+        Menu → <strong>General notes</strong>. New note needs a title. Filter matches the title and the note body.
+        These notes are not tied to a verse. They stay on this device and go out with Export study data.</p>
+
+        <p style="margin-bottom:1rem"><strong>Summary notes</strong><br>
+        Menu → <strong>Summary notes</strong>. A chapter note locks the four questions, each with this chapter’s reference, and each has its own answer box. The question lines do not change.<br>
+        Menu → <strong>Book summary</strong> opens this book. The five questions use the same locked lines and answer boxes. Chapter summaries stay on that screen, in order. A missing chapter stays marked not written.<br>
+        Menu → <strong>Print or copy</strong>. Title, size, and bold are already set. Chapter notes print as one document. A general note prints alone, with its image. A chapter summary, a book’s chapter summaries, and the book summary each have their own page.<br>
+        <strong>Summary</strong> in Controls opens this chapter’s note. <strong>Minimize</strong> saves it and leaves a chip beside Controls. Tap the chip to return to the same answer box.<br>
+        No length limit. Saved on this device until you delete them. They go out with Export study data.</p>
+
+        <p style="margin-bottom:1rem"><strong>Anchor</strong><br>
+        One reading spot. Books, Search, and hops do not move it.<br>
+        <strong>Set Anchor here</strong> saves the verse at the top of the screen.<br>
+        <strong>Tools → Set Anchor</strong> saves that verse, including the last verse of a chapter.<br>
+        <strong>Anchor</strong> returns you there. <strong>Undo</strong> is offered for a few seconds after a set.<br>
+        When controls are hidden, the Anchor chip at the top also returns you.</p>
+
         <p style="margin-bottom:1rem"><strong>Chapters</strong><br>
-        ◀ ▶ move chapters. Dim at first/last. Sample has Gen 1–2.</p>
+        ◀ ▶ move chapters and leave Controls open, so Set Anchor here is still there. Dim at first/last. Sample has Gen 1–2.</p>
 
         <p style="margin-bottom:1rem"><strong>Context (offline)</strong><br>
         Tap <strong>Context</strong> while viewing a chapter for a short overview: book purpose, key themes, simple chapter outline, and where the chapter sits in the larger story. Fully offline.</p>
 
         <p style="margin-bottom:1rem"><strong>Research / Commentary</strong><br>
-        Tap <strong>Research</strong> while viewing a chapter. Choose Adam Clarke or Tyndale Open Study Notes.
+        Tap <strong>Research</strong> while viewing a chapter. Choose Adam Clarke, Jamieson-Fausset-Brown (all 66 books), or Tyndale Open Study Notes.
         Notes are fetched from the free bible.helloao.org API and cached on this device so they work offline afterward.</p>
+        <p style="margin-bottom:1rem"><strong>Research / Theme</strong><br>
+        Same Research button, then <strong>Theme</strong>. Follow the numbered steps on that tab.
+        <strong>Clear theme</strong> wipes the box, prompt, hits, and pasted list so the next motif starts clean.
+        <strong>Scan KJV</strong> lists whole-word hits. Tap a hit to peek. <strong>Open chapter</strong> jumps to the reader; ← Back returns to Theme.</p>
+        <p style="margin-bottom:1rem"><strong>Research / Places</strong><br>
+        Tools → <strong>Places</strong> opens this chapter’s place list. <strong>Chapter picture</strong> plots towns, districts, and regions on one map. Gold is a usual site. Blue is proposed. Rings are regions. The dashed line is a straight-line picture, not a surveyed walk.</p>
 
         <p style="margin-bottom:1rem"><strong>Import a whole testament</strong><br>
         Open Books. Tap <strong>Import missing Old Testament</strong> or <strong>Import missing New Testament</strong>. The app reads the bundled KJV files on this site (<code>kjv-ot.json</code> / <code>kjv-nt.json</code>) and stores only books that are not already loaded. Green when done. Red <strong>Not completed</strong> plus <strong>Try again</strong> if a pack file is missing. Per-book Import still accepts your own JSON.</p>
 
-        <p style="margin-bottom:1rem"><strong>Subject search</strong><br>
-        In Search, type a topic or everyday word. Order: exact topic name from the loaded pack, then Step A aliases, then word hits in loaded KJV.
-        Tap a heading for KJV verse references, then tap a reference to open the reader.</p>
+        <p style="margin-bottom:1rem"><strong>Search</strong><br>
+        Type a word, a subject, or a reference such as <strong>John 3:16</strong> or <strong>jhn.3.16</strong>. A reference is offered first. Word hits scan loaded books in canon order (you will see which book is being scanned). Subject headings still come from the topical pack, then aliases.</p>
         <p style="margin-bottom:1rem"><strong>Topical pack (Step B, optional)</strong><br>
         Menu → <strong>Load Topical Pack</strong>. One action. Green when loaded. Red <strong>Not completed</strong> and <strong>Try again</strong> if it fails.
         Place <code>topics-torrey.json</code> in the repo root (same folder as index.html), same pattern as the TSK pack. The app still works if that file is missing.</p>
@@ -4559,16 +8440,20 @@ function openHelp() {
         Use <strong>Mark this word</strong> inside the panel to put a thin outline on that occurrence only.<br>
         <strong>Remove mark</strong> clears it. Long-press + drag still selects text for Color as before.</p>
         <p style="margin-bottom:1rem"><strong>Verse number</strong><br>
-        Tap a verse number for faint word-level color suggestions with a one-line reason. Nothing is saved until Keep or Clear. Speech frames may be blue; the rest of the verse is not washed.</p>
+        Tap a verse number. Faint groups open on the same color tray. Nothing is saved. Tap a group, then a color, to recolor it. Tap that group again to drop it. Select words the app missed, then tap a color, to add them. Keep writes the set once. Clear throws the preview away. If nothing qualifies, the note quotes the verse and says why it was left alone.</p>
         <p style="margin-bottom:1rem"><strong>Phrase as a unit</strong><br>
         If you tap a word that belongs to a known phrase (meal offering, burnt offering, holy convocation), the phrase is treated first: one sense, then that phrase in this book, then in the loaded KJV.</p>
         <p style="margin-bottom:1rem"><strong>Then · Kind · Now</strong><br>
-        On a verse tap <strong>Then-Now</strong>. You get Then / Kind / Now questions only. Close returns to the verse. Nothing is saved.</p>
+        On a verse tap <strong>Tools</strong> then <strong>Then-Now</strong>. You get Then / Kind / Now questions only. Close returns to the verse. Nothing is saved.</p>
 
         <p style="margin-bottom:1rem"><strong>Backup</strong><br>
         Menu → Export / Import study data.</p>
 
-        <p style="margin-bottom:0.5rem"><strong>Version</strong> 6.38.0</p>
+        <p style="margin-bottom:1rem"><strong>Check for update</strong><br>
+        Menu → <strong>Check for update</strong>. Needs internet. Compares this device to <code>version.json</code> on the site.
+        If the site is newer, Update now replaces app files only. Notes, highlights, and imported KJV stay on this device.
+        <strong>Force refresh app</strong> is the iOS hammer: drops the service worker cache and reloads.</p>
+        <p style="margin-bottom:0.5rem"><strong>Version</strong> ${APP_VERSION}</p>
       </div>
     </div>
   `);
@@ -4579,7 +8464,7 @@ function openAbout() {
   showOverlay(`
     <div class="panel">
       <button class="close" type="button">×</button>
-      <h2>About – KJV Study v6.38.0</h2>
+      <h2>About – KJV Study v${APP_VERSION}</h2>
       <p style="line-height:1.65;margin-bottom:0.8rem">
         Strictly private, local-only Progressive Web App for personal Bible study.
         Designed for comfortable long sessions and deep color-index thematic study.
@@ -4590,21 +8475,24 @@ function openAbout() {
         Analyze learning data remain on this device only (IndexedDB).
       </p>
       <p style="line-height:1.65;margin-bottom:0.8rem">
-        <strong>Text:</strong> This app is for free public-domain Bible text (KJV).
-        A public-domain KJV Genesis sample is included for testing.
-        Import your own free KJV (or other public-domain) text in the documented JSON format.
+        <strong>Text:</strong> Public-domain KJV. Genesis 1–2 is the first-run sample.
+        Full OT and NT JSON files ship with the app. Use Books or Menu to load missing books.
+        A lock screen password only hides the UI on this device; it is not encryption.
+        Study data stays in this browser profile (IndexedDB). App updates replace files only.
       </p>
       <p style="line-height:1.65;margin-bottom:0.8rem">
         <strong>Context:</strong> Offline book purpose, key themes, chapter outline, and place in the story for the current chapter.<br><br>
-        <strong>Research:</strong> Adam Clarke’s Commentary and Tyndale Open Study Notes
+        <strong>Research:</strong> Adam Clarke, Jamieson-Fausset-Brown (66 books), and Tyndale Open Study Notes
         (via the free bible.helloao.org API). Chapters are cached locally after first load.
+        <strong>Theme</strong> tab is a workbench: scan loaded KJV, peek verses in place, then optionally copy a Grok prompt. It does not answer as Grok.
+        <strong>Places</strong> tab loads Theographic places, then a full-screen zoomable OpenStreetMap with footnotes under the map.
       </p>
       <p style="line-height:1.65;margin-bottom:0.8rem">
         <strong>Install:</strong> On supported browsers (Chrome, Edge, Safari on iOS/iPadOS,
         Chromebook) use the browser’s “Add to Home Screen” / “Install app” option
         for a full-screen, offline-capable experience.
       </p>
-      <p style="font-size:0.9em;color:var(--text-dim)">Version 6.38.0 – personal data stays on device</p>
+      <p style="font-size:0.9em;color:var(--text-dim)">Version ${APP_VERSION} – personal data stays on device</p>
     </div>
   `).querySelector('.close').onclick = function () {
     closeOverlay(this.closest('.overlay'));

@@ -1,9 +1,9 @@
-/* storage.js – IndexedDB wrapper for all private data. v6.37.0
+/* storage.js – IndexedDB wrapper for all private data. v6.59.0
    Everything stays on-device. No network calls.
 */
 
 const DB_NAME = 'nasb-study-db';
-const DB_VERSION = 8;
+const DB_VERSION = 11;
 
 let db = null;
 
@@ -58,6 +58,17 @@ export function openDB() {
       if (!database.objectStoreNames.contains('chains')) {
         // Named saved study chains (title + explanation + ordered refs)
         database.createObjectStore('chains', { keyPath: 'id' });
+      }
+      if (!database.objectStoreNames.contains('generalNotes')) {
+        database.createObjectStore('generalNotes', { keyPath: 'id' });
+      }
+      if (!database.objectStoreNames.contains('noteImages')) {
+        // Original image blobs for notes and chains (no resize)
+        database.createObjectStore('noteImages', { keyPath: 'id' });
+      }
+      if (!database.objectStoreNames.contains('summaryNotes')) {
+        // Chapter and book summaries. Not tied to a verse.
+        database.createObjectStore('summaryNotes', { keyPath: 'id' });
       }
     };
     req.onsuccess = (e) => {
@@ -159,26 +170,46 @@ export async function getAllHighlights() {
 
 /* Notes */
 export async function getNote(key) {
+  const rec = await getNoteRecord(key);
+  return rec ? (rec.text || '') : '';
+}
+
+export async function getNoteRecord(key) {
   await openDB();
   return new Promise((res, rej) => {
     const r = tx('notes').get(key);
-    r.onsuccess = () => res(r.result ? r.result.text : '');
+    r.onsuccess = () => res(r.result || null);
     r.onerror = () => rej(r.error);
   });
 }
 
-export async function setNote(key, text) {
+export async function setNote(key, text, imageIds) {
   await openDB();
+  const ids = Array.isArray(imageIds) ? imageIds.filter(Boolean) : null;
   return new Promise((res, rej) => {
-    if (!text || !text.trim()) {
+    const emptyText = !text || !String(text).trim();
+    const emptyImgs = !ids || !ids.length;
+    if (emptyText && emptyImgs) {
       const r = tx('notes', 'readwrite').delete(key);
       r.onsuccess = () => res();
       r.onerror = () => rej(r.error);
     } else {
-      const r = tx('notes', 'readwrite').put({ key, text });
+      const rec = { key, text: text || '' };
+      if (ids) rec.imageIds = ids;
+      else rec.imageIds = [];
+      const r = tx('notes', 'readwrite').put(rec);
       r.onsuccess = () => res();
       r.onerror = () => rej(r.error);
     }
+  });
+}
+
+export async function getAllNotes() {
+  await openDB();
+  return new Promise((res, rej) => {
+    const r = tx('notes').getAll();
+    r.onsuccess = () => res(r.result || []);
+    r.onerror = () => rej(r.error);
   });
 }
 
@@ -199,6 +230,53 @@ export async function setCrossRefs(key, refs) {
     r.onsuccess = () => res();
     r.onerror = () => rej(r.error);
   });
+}
+
+export async function getAllCrossRefs() {
+  await openDB();
+  return new Promise((res, rej) => {
+    const r = tx('crossrefs').getAll();
+    r.onsuccess = () => res(r.result || []);
+    r.onerror = () => rej(r.error);
+  });
+}
+
+/** One-pass chapter maps. Does not change stored records. */
+export async function getChapterVerseMaps(keys) {
+  const keySet = new Set(keys || []);
+  const highlightMap = {};
+  const noteMap = {};
+  const xrefPersonal = {};
+  const wordMarkMap = {};
+  const [highlights, notes, xrefs, marks] = await Promise.all([
+    getAllHighlights(),
+    getAllNotes(),
+    getAllCrossRefs(),
+    getAllWordMarks()
+  ]);
+  for (const row of highlights) {
+    if (!row || !keySet.has(row.key)) continue;
+    if (row._legacy) {
+      highlightMap[row.key] = { _legacyColors: (row.ranges || []).map((r) => r.color) };
+    } else {
+      highlightMap[row.key] = row.ranges || [];
+    }
+  }
+  for (const row of notes) {
+    if (!row || !keySet.has(row.key)) continue;
+    const hasText = !!(String(row.text || row.body || row.note || '').trim());
+    const hasImgs = Array.isArray(row.imageIds) && row.imageIds.length;
+    noteMap[row.key] = hasText || hasImgs;
+  }
+  for (const row of xrefs) {
+    if (!row || !keySet.has(row.key)) continue;
+    xrefPersonal[row.key] = Array.isArray(row.refs) && row.refs.length > 0;
+  }
+  for (const row of marks) {
+    if (!row || !keySet.has(row.key)) continue;
+    wordMarkMap[row.key] = row.marks || [];
+  }
+  return { highlightMap, noteMap, xrefPersonal, wordMarkMap };
 }
 
 /* Learning model – simple keyword boosts from user feedback */
@@ -305,6 +383,107 @@ export async function deleteSharedNote(id) {
   await openDB();
   return new Promise((res, rej) => {
     const r = tx('sharedNotes', 'readwrite').delete(id);
+    r.onsuccess = () => res();
+    r.onerror = () => rej(r.error);
+  });
+}
+
+/* ----- General notes (titled, not tied to a verse) ----- */
+function newGeneralNoteId() {
+  return 'gn_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+}
+
+export async function getGeneralNote(id) {
+  await openDB();
+  return new Promise((res, rej) => {
+    const r = tx('generalNotes').get(id);
+    r.onsuccess = () => res(r.result || null);
+    r.onerror = () => rej(r.error);
+  });
+}
+
+export async function getAllGeneralNotes() {
+  await openDB();
+  return new Promise((res, rej) => {
+    const r = tx('generalNotes').getAll();
+    r.onsuccess = () => res(r.result || []);
+    r.onerror = () => rej(r.error);
+  });
+}
+
+export async function saveGeneralNote(note) {
+  await openDB();
+  const now = new Date().toISOString();
+  if (!note.id) note.id = newGeneralNoteId();
+  if (!note.createdAt) note.createdAt = now;
+  note.updatedAt = now;
+  note.title = (note.title || '').trim();
+  note.text = note.text || '';
+  return new Promise((res, rej) => {
+    const r = tx('generalNotes', 'readwrite').put(note);
+    r.onsuccess = () => res(note);
+    r.onerror = () => rej(r.error);
+  });
+}
+
+export async function deleteGeneralNote(id) {
+  await openDB();
+  return new Promise((res, rej) => {
+    const r = tx('generalNotes', 'readwrite').delete(id);
+    r.onsuccess = () => res();
+    r.onerror = () => rej(r.error);
+  });
+}
+
+
+/* ----- Summary notes (chapter / book, not tied to a verse) ----- */
+function newSummaryNoteId() {
+  return 'sn_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+}
+
+export async function getSummaryNote(id) {
+  await openDB();
+  return new Promise((res, rej) => {
+    const r = tx('summaryNotes').get(id);
+    r.onsuccess = () => res(r.result || null);
+    r.onerror = () => rej(r.error);
+  });
+}
+
+export async function getAllSummaryNotes() {
+  await openDB();
+  return new Promise((res, rej) => {
+    const r = tx('summaryNotes').getAll();
+    r.onsuccess = () => res(r.result || []);
+    r.onerror = () => rej(r.error);
+  });
+}
+
+export async function saveSummaryNote(note) {
+  await openDB();
+  const now = new Date().toISOString();
+  if (!note.id) note.id = newSummaryNoteId();
+  if (!note.createdAt) note.createdAt = now;
+  note.updatedAt = now;
+  note.kind = note.kind === 'book' ? 'book' : 'chapter';
+  note.title = (note.title || '').trim();
+  note.text = note.text || '';
+  if (note.ref != null) note.ref = String(note.ref);
+  if (note.legacyText != null) note.legacyText = String(note.legacyText);
+  if (Array.isArray(note.answers)) {
+    note.answers = note.answers.map(a => (a == null ? '' : String(a)));
+  }
+  return new Promise((res, rej) => {
+    const r = tx('summaryNotes', 'readwrite').put(note);
+    r.onsuccess = () => res(note);
+    r.onerror = () => rej(r.error);
+  });
+}
+
+export async function deleteSummaryNote(id) {
+  await openDB();
+  return new Promise((res, rej) => {
+    const r = tx('summaryNotes', 'readwrite').delete(id);
     r.onsuccess = () => res();
     r.onerror = () => rej(r.error);
   });
@@ -458,7 +637,7 @@ export async function saveCachedCommentary(key, data) {
 /* ----- Export / Import all personal data ----- */
 export async function exportAllData() {
   await openDB();
-  const [books, highlights, notes, crossrefs, learning, settings, history, sharedNotes, wordMarks, chains] = await Promise.all([
+  const [books, highlights, notes, crossrefs, learning, settings, history, sharedNotes, wordMarks, chains, generalNotes, noteImages, summaryNotes] = await Promise.all([
     getAllBooks(),
     getAllHighlights(),
     new Promise((res, rej) => {
@@ -476,12 +655,20 @@ export async function exportAllData() {
     getLastPosition(),
     getAllSharedNotes(),
     getAllWordMarks(),
-    getAllChains()
+    getAllChains(),
+    getAllGeneralNotes(),
+    getAllNoteImages(),
+    getAllSummaryNotes()
   ]);
+
+  const imagesOut = [];
+  for (const img of (noteImages || [])) {
+    imagesOut.push(await noteImageToExport(img));
+  }
 
   return {
     format: 'kjv-study-backup',
-    version: 4,
+    version: 6,
     exportedAt: new Date().toISOString(),
     books,
     highlights,
@@ -492,7 +679,10 @@ export async function exportAllData() {
     history,
     sharedNotes,
     wordMarks,
-    chains
+    chains,
+    generalNotes,
+    summaryNotes,
+    noteImages: imagesOut
   };
 }
 
@@ -525,7 +715,7 @@ export async function importAllData(data, { replace = true } = {}) {
   // Notes
   if (Array.isArray(data.notes)) {
     for (const row of data.notes) {
-      if (row && row.key) await setNote(row.key, row.text || '');
+      if (row && row.key) await setNote(row.key, row.text || '', row.imageIds || []);
     }
   }
 
@@ -569,6 +759,24 @@ export async function importAllData(data, { replace = true } = {}) {
   if (Array.isArray(data.chains)) {
     for (const chain of data.chains) {
       if (chain && chain.id) await saveChain(chain);
+    }
+  }
+
+  if (Array.isArray(data.generalNotes)) {
+    for (const note of data.generalNotes) {
+      if (note && note.id) await saveGeneralNote(note);
+    }
+  }
+
+  if (Array.isArray(data.summaryNotes)) {
+    for (const note of data.summaryNotes) {
+      if (note && note.id) await saveSummaryNote(note);
+    }
+  }
+
+  if (Array.isArray(data.noteImages)) {
+    for (const img of data.noteImages) {
+      if (img && img.id) await importNoteImage(img);
     }
   }
 }
@@ -649,3 +857,127 @@ export async function getChainsForVerse(verseKey) {
   return all.filter((c) => Array.isArray(c.nodes) && c.nodes.some((n) => n && n.key === verseKey));
 }
 
+/* ----- Note / chain images (original pixels, stored as Blob) ----- */
+function newImageId() {
+  return 'img_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+}
+
+export async function saveNoteImage(file) {
+  await openDB();
+  if (!file) throw new Error('No image file');
+  const blob = file instanceof Blob ? file : new Blob([file]);
+  const rec = {
+    id: newImageId(),
+    blob,
+    mime: blob.type || 'image/jpeg',
+    name: (file && file.name) ? String(file.name) : '',
+    size: blob.size || 0,
+    createdAt: new Date().toISOString()
+  };
+  return new Promise((res, rej) => {
+    if (!db.objectStoreNames.contains('noteImages')) return rej(new Error('Images store missing'));
+    const r = tx('noteImages', 'readwrite').put(rec);
+    r.onsuccess = () => res(rec);
+    r.onerror = () => rej(r.error);
+  });
+}
+
+export async function getNoteImage(id) {
+  await openDB();
+  return new Promise((res, rej) => {
+    if (!db.objectStoreNames.contains('noteImages')) return res(null);
+    const r = tx('noteImages').get(id);
+    r.onsuccess = () => res(r.result || null);
+    r.onerror = () => rej(r.error);
+  });
+}
+
+export async function getNoteImages(ids) {
+  const list = Array.isArray(ids) ? ids.filter(Boolean) : [];
+  const out = [];
+  for (const id of list) {
+    const rec = await getNoteImage(id);
+    if (rec) out.push(rec);
+  }
+  return out;
+}
+
+export async function deleteNoteImage(id) {
+  await openDB();
+  return new Promise((res, rej) => {
+    if (!db.objectStoreNames.contains('noteImages')) return res();
+    const r = tx('noteImages', 'readwrite').delete(id);
+    r.onsuccess = () => res();
+    r.onerror = () => rej(r.error);
+  });
+}
+
+export async function deleteNoteImages(ids) {
+  const list = Array.isArray(ids) ? ids.filter(Boolean) : [];
+  for (const id of list) await deleteNoteImage(id);
+}
+
+export async function getAllNoteImages() {
+  await openDB();
+  return new Promise((res, rej) => {
+    if (!db.objectStoreNames.contains('noteImages')) return res([]);
+    const r = tx('noteImages').getAll();
+    r.onsuccess = () => res(r.result || []);
+    r.onerror = () => rej(r.error);
+  });
+}
+
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(fr.result);
+    fr.onerror = () => reject(fr.error);
+    fr.readAsDataURL(blob);
+  });
+}
+
+async function noteImageToExport(img) {
+  if (!img) return null;
+  let dataUrl = '';
+  try {
+    if (img.blob) dataUrl = await blobToDataUrl(img.blob);
+    else if (img.dataUrl) dataUrl = img.dataUrl;
+  } catch (_) {}
+  return {
+    id: img.id,
+    mime: img.mime || '',
+    name: img.name || '',
+    size: img.size || 0,
+    createdAt: img.createdAt || '',
+    dataUrl
+  };
+}
+
+async function importNoteImage(row) {
+  if (!row || !row.id) return;
+  let blob = row.blob;
+  if (!blob && row.dataUrl && typeof row.dataUrl === 'string') {
+    try {
+      const res = await fetch(row.dataUrl);
+      blob = await res.blob();
+    } catch (_) {
+      blob = null;
+    }
+  }
+  if (!blob) return;
+  await openDB();
+  const rec = {
+    id: row.id,
+    blob,
+    mime: row.mime || blob.type || 'image/jpeg',
+    name: row.name || '',
+    size: blob.size || row.size || 0,
+    createdAt: row.createdAt || new Date().toISOString()
+  };
+  return new Promise((res, rej) => {
+    if (!db.objectStoreNames.contains('noteImages')) return res();
+    const r = tx('noteImages', 'readwrite').put(rec);
+    r.onsuccess = () => res(rec);
+    r.onerror = () => rej(r.error);
+  });
+}

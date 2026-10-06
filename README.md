@@ -1,6 +1,264 @@
-# KJV Study PWA – v6.38.0
+# KJV Study PWA – v6.69.0
 
 Private, local-only Bible study (public-domain KJV). All data stays on your device.
+
+## New in 6.69.0
+- Menu → Print or copy. Title, type size, and bold are already set.
+- This chapter’s notes print as one document. A general note prints alone, with its image.
+- A chapter summary, this book’s chapter summaries, and the book summary each print or copy on their own.
+
+## New in 6.68.0
+- Menu → Book summary opens the book now on screen.
+- Five locked questions, each with its own answer box, in the same pattern as a chapter summary.
+- Chapter summaries stay on that screen in order. A chapter with no summary is marked not written.
+- The key chapter is chosen from that list, not typed as a verse.
+
+## New in 6.67.0
+- A chapter summary locks the four questions. Each line includes the chapter reference and has its own answer box.
+- A book summary locks its one question the same way. Question lines cannot be edited.
+- Answer boxes have no length limit. An older single-box note stays one box.
+
+## New in 6.66.0
+- Holy Spirit, Antichrist figure, and Satan choices paint that word. They no longer reopen the same question.
+- Spirit of God, God's Spirit, Holy Ghost, and Spirit of the LORD are already Holy Spirit and do not ask.
+- Human / other, animal, and snake still leave the word unpainted.
+
+## New in 6.65.0
+- Summary notes sort by book, then chapter number. 1 Samuel 10 follows 1 Samuel 2, not 1 Samuel 1.
+- A book note stays after that book's chapter notes. Titles that are not a book name use the same number-aware order.
+- Chapter buttons, color review, search hits, and Strong's other-uses lists use chapter and verse numbers, not text order.
+
+## New in 6.64.0
+- Chapter picture keeps the map full screen. Notes starts closed.
+- Stops are numbered on the map. The write-up is behind Notes and scrolls on its own.
+- Places panel fills the screen on a wide window so the chapter list can scroll.
+
+## New in 6.63.0
+- Chapter picture plots the towns, districts, and regions for 1 Samuel 9 on one map.
+- Gold is a usual site. Blue is a proposed district. Rings are regions, not towns.
+- The dashed line is a straight-line picture. It is not a surveyed walk.
+
+## New in 6.62.0
+- Tools → Places opens this chapter’s place list in verse order.
+- If those names share one map point, the panel says so and does not print 0 miles.
+- Region phrases in the verse that are not separate map points are listed under the walk card.
+
+## New in 6.61.0
+- Tap a word and the Strong's number is the tag under that word in that verse. The English spelling is not used to pick a number.
+- Other verses are other uses of that same number, with the KJV word printed. Luke 23:27 and Matthew 11:17 no longer appear for 1 Samuel 7:2 "lamented".
+- The usage outline is shown first (Qal wail versus Niphal "go mourning after"). If a word has no tag, the panel says so and does not guess.
+
+## New in 6.60.9
+- Chapter summary questions are now: key verse, what happened before the key, what happened after the key, what is still unresolved. Book question unchanged.
+
+## New in 6.60.8
+- Minimize, then the Summary chip, returns the caret and scroll to the same spot in the note.
+
+## New in 6.60.7
+- Summary in Controls opens this chapter’s summary. Minimize saves it and leaves a chip beside Controls.
+
+## New in 6.60.6
+- Menu → Summary notes. The four chapter questions stay on that screen. The book question is separate.
+- Summary notes are saved on this device until deleted, and they export with study data.
+
+## New in 6.60.5
+- Tools → Set Anchor saves that verse. Controls → Set Anchor here is unchanged (verse at the top of the screen).
+- Controls opens on the first tap at the bottom of a chapter.
+- Color tray, Color Index, and Review show what the color means, not the color name.
+
+## New in 6.60.4
+**Verse-number suggestions use the color tray (step 2)**
+- Tap a verse number. Faint groups open on the same tray. Nothing is saved.
+- Tap a group, then a color, to recolor it. Tap that group again to drop it.
+- Select words the app missed, then tap a color, to add them.
+- Keep writes the set once. Clear throws the preview away.
+
+## New in 6.60.3
+**Color tray stays open (step 1)**
+- Color opens a tray on the verse and leaves it open.
+- Select words, tap a color, select the next group, tap a color. Done closes it.
+- A color tap with nothing selected does not paint the verse.
+- Verse-number suggestions are unchanged.
+
+## New in 6.60.2
+**Controls stay open on chapter arrows**
+- ◀ ▶ from Controls advances the chapter and leaves Controls open.
+- Set Anchor here is still on screen for the new chapter. No second open.
+
+## New in 6.60.0
+**Color / Research / study expansions**
+- Color apply clips speech frames (God said / Jesus saith) instead of washing the whole verse.
+- Dual-sense words (spirit / beast / serpent) ask for a sense before paint.
+- Color chips open the saved span with Unpaint and Shrink-to-frames.
+- Review by color shows the painted words and can unpaint.
+- Non-bundled-KJV wording is flagged. Tap-a-word shows this-chapter counts.
+- Research: find-in-note, pin to the verse on screen, People tab for this chapter.
+- Theme dossiers save/load on device. Chains can compare two hops.
+
+## New in 6.59.1
+**Note indicator**
+- A stored verse note (private or shared) turns the **Note** button green again.
+- Compact markers are labeled Note / X-ref / Chain / Color so a green chip is not mistaken for a missing note button.
+
+## New in 6.59.0
+**Existing-feature pass (no new study types)**
+- Verse rows stay quiet: status dots + Tools. The six actions open on demand.
+- Search accepts a reference (`John 3:16`, `jhn.3.16`, `John 3`) and shows scan progress on word searches.
+- First-run banner and Menu → Import OT/NT load missing bundled KJV books. Notes are not touched.
+- Cross-ref banner hides after the book is loaded. **Load remaining books** fills the rest from the local TSK file.
+- Anchor bar collapses until a seat is set. High-traffic saves/copies use an in-app status toast instead of a blocking alert.
+- Books list: Last read badge, On device / Missing filter. Chapter render reads study data in one pass.
+- Help / About match the bundled-import path. App update still replaces files only; IndexedDB is unchanged.
+
+## New in 6.58.0
+**Research — Places compass**
+- Full-screen map shows N / E / S / W in the top-right corner so north is obvious without street labels.
+
+## New in 6.57.0
+**Research — Places: add a second city and see the distance**
+- On the full map tap **Add place**.
+- Type a name → Search → tap the hit. A blue marker drops. A line is drawn to the gold place.
+- Miles / km and a rough walking-day estimate appear under the map.
+- Remove undoes one added place. Limit is five extras.
+
+## New in 6.56.0
+**Research — Places English name on the marker**
+- Full-screen map keeps Esri tiles (roads/terrain).
+- The gold marker now shows the Theographic / KJV English name as our own label, so local-script tile text no longer hides the name.
+
+## New in 6.55.0
+**Research — Places chrome stays on screen**
+- Close is a labeled red button on the top bar and the bottom bar. The map cannot cover it.
+- Notes is on the bottom bar. Tap Notes or the gold marker to open footnotes.
+- Removed the broken Leaflet layer-control box.
+
+## New in 6.54.0
+**Research — Places map tiles**
+- CARTO tiles now demand an API key, so they were replaced.
+- Default map is Esri World Street Map (English labels, no key).
+- Layer control (top right) can switch to OpenStreetMap if Esri is blocked.
+
+## New in 6.53.0
+**Research — Places map fills the screen**
+- Map uses the full viewport height. Title bar sits on top of the map.
+- English place names via CARTO Voyager tiles (not local-script OSM labels).
+- Footnotes are one tap: **Notes** / **Hide notes**. They no longer steal the map height.
+
+## New in 6.52.0
+**Research — Places full-screen map**
+- Tap a place for a full-screen map: zoom (+/− or pinch), drag to slide.
+- Footnotes (Theographic note + verses) stay under the map and scroll on their own.
+- × closes the map and returns to the Places list.
+- Leaflet is bundled (`leaflet.js` / `leaflet.css`). Map tiles still come from OpenStreetMap (internet).
+
+## New in 6.51.0
+**Research — Places works in the panel**
+- Lists named places for the chapter on screen from the Theographic API.
+- Search the 1,274-place index by KJV / modern name.
+- Tap a place for description, coordinates, verse list, and an OpenStreetMap in the same panel.
+- OpenBible.info atlas link is offered when you want other proposed sites.
+- Needs internet the first time. The places index stays in memory for the session.
+
+## New in 6.50.0
+**Research — Places tab added**
+- Fifth tab on Research: **Places**.
+
+## New in 6.49.0
+**Menu → Check for update**
+- Compares this device to `version.json` on the site (not a guess from the service worker).
+- If the site is newer, **Update now** replaces app files only. IndexedDB study data is not touched.
+- **Force refresh app** is back on the menu (the handler was already there; the button was missing).
+- `app.js` uses one `APP_VERSION` for the register query, version bar, Help, and About.
+
+## New in 6.48.0
+**Service worker query matches this release**
+- `app.js` registers `./sw.js?v=6.48.0` (was left at 6.47.0). Help/About version lines match.
+
+**Cross-refs — Back returns to the list**
+- Tap a personal or TSK cross-reference, then chrome ← Back.
+- You land on the origin verse and the Cross-references panel opens again so the next ref is one tap, not a hunt through verse tools.
+
+## New in 6.47.0
+**Images on verse notes, general notes, and chains**
+- Add image from the note or chain editor. The file is stored as-is (original pixels). No shrink, no re-encode.
+- Thumbnails sit under the text. Tap a thumbnail for a full-screen view of the original image.
+- Remove with the × on the thumbnail. Images stay on this device and ride along in Export / Import study data.
+
+## New in 6.46.0
+**Menu → General notes**
+- Titled notes that are not tied to a verse. Empty title saves as Untitled note.
+- Filter matches title and body. New / edit / delete stay on this device.
+- Included in Export / Import study data.
+
+## New in 6.45.0
+**Menu → Notes — find verse notes**
+- Lists every private verse note and every shared note on this device.
+- Filter matches note text and the verse reference (e.g. John, gen.1.3).
+- Tap a row to open that verse and the note panel.
+- Shared notes appear once, with all linked verses named. No new note type. No titles.
+
+## New in 6.44.0
+**Verse-number tap — reason for the paint**
+- Tap any verse number. Faint word-level suggestions still wait for Keep or Clear.
+- Each suggestion quotes the span in this verse and names the color subject (not a lesson).
+- If nothing qualifies, the note quotes the verse and says why it was left alone (dual-sense words such as bare “spirit” or “beast” stay unpainted).
+- Speech frames stay blue; the words after the frame are not washed.
+- Color chips next to a highlighted verse now show the subject beside the color so you do not open the palette to remember it.
+
+## New in 6.43.1
+**Research — Theme steps + Clear**
+- Numbered recipe at the top of Theme: type → Scan KJV → peek → optional Grok prompt → paste refs.
+- **Clear theme** wipes the theme box, prompt, hits, peek, and pasted list so the next motif starts clean.
+
+## New in 6.43.0
+**Research — Theme workbench**
+- Theme is a numbered workbench. Your theme box is never overwritten by the Grok prompt.
+- Tap a local hit or pasted ref to **peek** the verse in the same panel (Stay / Open chapter / Add to trail).
+- **Open chapter** still jumps to the reader. ← Back restores the Theme panel with the same theme, prompt, and pasted list.
+- Pasted refs now show the KJV verse text when that book is loaded.
+- Theme tab is remembered if it was the last Research tab used.
+
+## New in 6.42.0
+**Research — Theme**
+- Fourth tab on Research: **Theme**. Not Grok. Not commentary.
+- Uses the chapter on screen as context.
+- **Improve phrasing** attaches context, a theological filter, verse-first, no sermon.
+- **Local hits** scans loaded books with the same whole-word match as Search.
+- **Copy Grok prompt** puts context + question + local inventory on the clipboard for Grok.
+- Paste a verse list (Genesis 3:24 or gen.3.24). Tap a ref to open it. Chrome ← Back still returns.
+- Clarke / JFB / Tyndale are unchanged.
+
+## New in 6.41.0
+**Search — word hits are complete and whole-word**
+- Loaded books are scanned in canon order, not IndexedDB id order.
+- Match is the typed word as a word (`east` is not `feast`, `beast`, or `breast`).
+- Every loaded book with a count greater than 0 is listed. The number is the full count. There is no 80-hit cutoff.
+- Word-in-loaded-KJV book rows come first. Tap a book for that book’s verses, in chapter/verse order. Subjects come after. Subject headings match exact name, starts-with, or a whole heading token — not letters inside another word.
+
+## New in 6.40.0
+**Research — JFB**
+- Third source: Jamieson-Fausset-Brown (public domain, all 66 books on bible.helloao.org).
+- Same fetch/cache path as Clarke and Tyndale. Clarke-only NUM/DEU handling is unchanged.
+
+## New in 6.39.3
+**Research**
+- Removed the 6.39.1 whole-text book-name counter. It treated Tyndale cross-references as the wrong book and printed a Clarke error on the Tyndale tab.
+- Tyndale is loaded by the requested book code only (NUM for Numbers, DEU for Deuteronomy).
+- Clarke Deuteronomy is fetched from NUM because that catalog has no DEU book. Clarke Numbers 1–34 are withheld only when that file’s own heading is Deuteronomy. Chapters 35–36 show as Numbers.
+
+## New in 6.39.1
+**Research / Clarke**
+- Do not show Adam Clarke when the helloao feed files the wrong book (Numbers was serving Deuteronomy).
+- Deuteronomy Clarke notes are fetched from that feed’s NUM slot.
+- Wrong chapters are not cached. Cache key changed so old Numbers notes are not reused.
+
+## New in 6.39.0
+**Reading Anchor**
+- One named spot: book, chapter, verse. Stored on this device only (`localStorage`).
+- Books picker, word Search, cross-refs, Prev/Next, and chains do **not** change it.
+- **Set Anchor here** uses the verse now on screen. Label updates at once (e.g. `Numbers 14:1`).
+- **Anchor** returns to that verse. **Undo** is available for a few seconds after a set.
+- When chrome is hidden, the top **Anchor · …** chip still returns you there.
 
 ## New in 6.38.0
 **Chain workbench — one open chain**
