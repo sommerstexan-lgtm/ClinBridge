@@ -1,6 +1,110 @@
-# KJV Study PWA – v6.69.0
+# KJV Study PWA – v6.99.8
+
+## New in 6.99.8
+
+- Chapter study has a **Switch Chapter** button beside Open map.
+- Tap it to jump to any other chapter (same book or different book, Old or New Testament).
+- Starting chapter and recent chapters stay at the top for one-tap return.
+- The chapter text area does not change size.
+
+## New in 6.79.9
+
+* Chapter study “Save chapter summary” now shows the confirmation toast above the modal (toast z-index raised above the overlay).
+
+## New in 6.79.8
+- Chapter study modal is centered on screen with more usable height.
+- Summary and verse-note text boxes stay fully visible while typing: larger bottom padding in the scroll area, height capped with internal scroll when long, and focus scrolls the box into the visible area so you can type, watch, and confirm the entry.
+
+## New in 6.79.7
+- Chapter study summary saves only after an actual edit, loads the fullest note, and refuses to replace a saved answer with a blank without confirmation.
+
+## New in 6.79.6
+- Chapter study recovers summary answers from the stored summary text when the answers array is incomplete.
+
+## New in 6.79.5
+- Chapter study text boxes stay visible above the on-screen keyboard while typing.
+
+## New in 6.79.4
+- Menu → **Shekel weight** converts a number of shekels (1 shekel = 11.33 g) to grams, ounces, pounds, and pounds + ounces.
+
+## New in 6.79.3
+- General note editor text box is larger (min ~280px) and scrolls internally so Chromebook touchpad can move through long notes without the box being too small.
+
 
 Private, local-only Bible study (public-domain KJV). All data stays on your device.
+
+## New in 6.79.2
+- Chapter summary boxes in Chapter study scroll with the typing line. The caret stays on screen while the box grows.
+- Leaving a chapter summary box for Verses or Verse notes, then coming back, returns focus to that same box and caret.
+
+## New in 6.79.1
+
+Private, local-only Bible study (public-domain KJV). All data stays on your device.
+
+## New in 6.79.1
+- Chapter study keeps the Verses / Verse notes / Chapter summary row and the Prev verse / Next verse row fixed at the top. The verse list scrolls under them. The working verse stays the same when you hop views.
+
+## New in 6.79.0
+
+Private, local-only Bible study (public-domain KJV). All data stays on your device.
+
+## New in 6.79.0
+- Menu → **Chapter study** opens the chapter on screen as one session. Verses, verse notes, and the chapter summary share one working verse. Prev and next keep that verse in all three views. Close returns to that verse in reading.
+- Verse notes in that session are every verse in order, editable in place, including empty verses. A shared note edited there updates its linked verses. Images already on a note are kept.
+- The chapter summary in that session is the same four-question note as Menu → Summary notes for this chapter. It does not create a second summary.
+
+## New in 6.78.1
+- Typing in a chapter summary answer no longer jumps the box to the top. The line you are typing stays on screen, below the gold hop button.
+- The same guard covers book summary answers, verse notes, general notes, legacy summary text, and chain notes.
+
+## New in 6.78.0
+- From any verse, Tools → **Chapter notes** opens this chapter’s note list in one tap (filter already set). Gold **Back to verse** returns to that verse.
+- Tools → **Chapter summary** opens this chapter’s summary from the same Tools row.
+- Verse notes Read mode has **Edit this note** so you can correct text then and there, then Back to notes returns to the same place.
+- Navigation between verse, verse notes, and chapter summary stays on the gold hop buttons — no Menu → search → open path required.
+
+## New in 6.77.3
+- The controls panel stays fully on screen. The notes return bar no longer pushes it off the top.
+
+## New in 6.77.2
+- One summary note per chapter title. The earlier note is kept. A second note for the same title is not saved or restored.
+
+## New in 6.77.1
+- Saving a verse note turns the Note button green again and shows the Note marker.
+- Chapter summary → Verse notes returns to the verse that was on screen.
+- Verse notes → Back to chapter summary returns to the same answer box.
+
+## New in 6.77.0
+- The gold hop button stays on screen while you scroll. Chapter summary and verse notes each keep the spot you left.
+- Verse notes returns to the same answer box. Chapter summary returns to the verse that was on screen.
+
+## New in 6.76.0
+- A chapter summary has Verse notes for that chapter, even if you opened the summary first.
+- Back to chapter summary returns to the same answer box.
+
+## New in 6.75.0
+- A verse note has Chapter summary for that chapter. Back to the verse returns to the same cursor.
+- Back to chapter summary returns to the same answer box.
+
+## New in 6.74.0
+- Verse notes for one chapter has Chapter summary. Back to verse notes returns to the same note.
+- Back to chapter summary returns to the same answer box.
+
+## New in 6.73.0
+- Open a verse from verse notes. Back to notes is on that verse and in the gold bar.
+- It returns to that same note, not the top of the list.
+
+## New in 6.72.0
+- Summary notes → Read these notes. Edit this note opens that summary. Save or Cancel returns to the same place.
+- Verse notes. Open under a note goes to that verse. Back to notes returns to the same place in the list or the reading page.
+
+## New in 6.71.0
+- Verse notes → Read these notes shows the filtered notes on screen. Verse number, note as written, blank line between notes. Copy and Print use that same page.
+- Summary notes uses the same Read, Copy, and Print. Title, then the note as written, blank line between notes.
+
+## New in 6.70.0
+- Verse notes → Copy these notes and Print these notes use the filter on screen.
+- Notes stay in verse order. Each note shows the verse number, then the note as written, with a blank line between notes.
 
 ## New in 6.69.0
 - Menu → Print or copy. Title, type size, and bold are already set.

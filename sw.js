@@ -1,9 +1,9 @@
-/* KJV Study PWA – Service Worker  v6.69.0
+/* KJV Study PWA – Service Worker  v6.99.41
    Network-first for app shell so updates apply on the first reload.
    IndexedDB data is never cached by the SW.
    version.json is never written to Cache Storage.
 */
-const CACHE_NAME = 'kjv-study-v6.69.0';
+const CACHE_NAME = 'kjv-study-v6.99.41';
 const SHELL = [
   './',
   './index.html',
@@ -18,14 +18,18 @@ const SHELL = [
   './subject-aliases.js',
   './topics-search.js',
   './precision.js',
+  './literary-structures.js',
   './sample-genesis.json',
   './manifest.json',
   './icon-192.png',
   './icon-512.png',
   './leaflet.js',
+  './html2canvas.min.js',
   './leaflet.css',
   './strongs-align.json',
-  './strongs-gloss.json'
+  './strongs-gloss.json',
+  './bdb-clean.json',
+  './thayers.json'
 ];
 
 self.addEventListener('install', (event) => {

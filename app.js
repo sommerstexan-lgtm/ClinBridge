@@ -1,4 +1,4 @@
-/* app.js – Main application controller. KJV Study PWA v6.59.0
+/* app.js – Main application controller. KJV Study PWA v6.99.41
    Client-side only. Personal data never leaves the device.
    Highlight system: solid background fills + mandatory pure black/white contrast text.
 */
@@ -12,9 +12,10 @@ import { kjvEnglishSense, phraseUnitAt } from './kjv-english.js';
 import { suggestSubjectHeadings, getSubjectHeading, formatSubjectRef } from './subject-aliases.js';
 import { lookupPackTopics, packTopicCount } from './topics-search.js';
 import * as precision from './precision.js';
+import { getLiteraryStructure } from './literary-structures.js';
 
 // ---------- App version (keep in lockstep with sw.js CACHE_NAME and version.json) ----------
-const APP_VERSION = '6.69.0';
+const APP_VERSION = '6.99.41';
 const THEO_API = 'https://bible.helloao.org/api/d/theographic';
 let theoPlacesIndex = null;
 let theoPlacesIndexPromise = null;
@@ -115,6 +116,57 @@ function chapterRegionPhrases(bookId, chapter) {
     }
   }
   return out;
+}
+
+
+async function placesMentionedInChapter(bookId, chapter) {
+  const index = await loadTheoPlacesIndex().catch(() => []);
+  if (!index || !index.length) return [];
+  const byKey = new Map();
+  index.forEach((p) => {
+    const names = [p.kjvName, p.name, p.id].filter(Boolean);
+    names.forEach((n) => {
+      const k = placeNameKey(n);
+      if (k && k.length >= 4 && !byKey.has(k)) byKey.set(k, p);
+    });
+  });
+  const found = new Map();
+  let empty = 0;
+  const candidates = [];
+  byKey.forEach((p, k) => {
+    const display = placeDisplayName(p);
+    if (display && display.length >= 4) candidates.push({ key: k, p, display: display.toLowerCase() });
+  });
+  for (let v = 1; v <= 90; v++) {
+    const text = bible.getVerseText(books, bookId, chapter, v);
+    if (!text) {
+      empty += 1;
+      if (empty >= 2 && v > 2) break;
+      continue;
+    }
+    empty = 0;
+    const lower = text.toLowerCase();
+    for (const c of candidates) {
+      if (lower.includes(c.display)) {
+        const id = c.p.id || c.key;
+        if (!found.has(id)) {
+          found.set(id, {
+            id: c.p.id,
+            name: c.p.name,
+            kjvName: c.p.kjvName,
+            featureType: c.p.featureType,
+            verses: [v],
+            latitude: c.p.latitude,
+            longitude: c.p.longitude
+          });
+        } else {
+          const existing = found.get(id);
+          if (!existing.verses.includes(v)) existing.verses.push(v);
+        }
+      }
+    }
+  }
+  return Array.from(found.values());
 }
 
 function chapterWalkHtml(places) {
@@ -341,9 +393,14 @@ function ensureLeaflet() {
 }
 
 function openPlaceMapScreen(place) {
-  const name = placeDisplayName(place);
-  const origin = placeCoords(place);
-  const hasCoord = !!origin;
+  if (activeMapSession && typeof activeMapSession.close === 'function') {
+    activeMapSession.close();
+  }
+  const isBlank = !!(place && place.blank);
+  let name = isBlank ? 'New route' : placeDisplayName(place);
+  let origin = isBlank ? null : placeCoords(place);
+  let originIdValue = isBlank ? '' : String(place.id || name);
+  let hasCoord = !!origin;
   const desc = Array.isArray(place.description) ? place.description.join(' ') : (place.description || '');
   const refs = Array.isArray(place.references) ? place.references : [];
   const shown = refs.slice(0, 40);
@@ -366,20 +423,27 @@ function openPlaceMapScreen(place) {
         </div>` : ''}
       </div>
       <div class="places-fs-dist" id="places-fs-dist" hidden></div>
-      <div class="places-fs-dock">
+      <div class="places-fs-dock places-fs-dock-main">
         <button type="button" class="places-fs-notes-btn" id="places-fs-notes-btn">Notes</button>
-        <button type="button" class="places-fs-add-btn" id="places-fs-add-btn"${hasCoord ? '' : ' disabled'}>Add place</button>
+        <button type="button" class="places-fs-add-btn" id="places-fs-add-btn">Add place</button>
+        <button type="button" class="places-fs-add-btn" id="places-fs-new-route">New route</button>
+        <button type="button" class="places-fs-add-btn" id="places-fs-legs-btn">Distances</button>
+        <button type="button" class="places-fs-add-btn" id="places-fs-save-img">Save image</button>
+        <button type="button" class="places-fs-add-btn" id="places-fs-min-btn">Minimize</button>
         <button type="button" class="places-fs-add-btn" id="places-fs-pic-btn">Chapter picture</button>
         <button type="button" class="places-fs-close" id="places-fs-close-2">Close</button>
       </div>
       <div class="places-fs-add" id="places-fs-add" hidden>
-        <p class="theme-step">Add a place</p>
+        <p class="theme-step" id="places-fs-add-title">Add a place</p>
+        <p class="theme-note">Set the start first, even if it is outside this chapter. Then add stops in order. New route keeps this army and starts another.</p>
         <div class="places-search-row">
-          <input type="search" id="places-fs-q" class="places-q" placeholder="Type a name…" autocomplete="off">
+          <input type="search" id="places-fs-q" class="places-q" placeholder="Type a name or pick below…" autocomplete="off">
           <button type="button" id="places-fs-go">Search</button>
         </div>
+        <div id="places-fs-chapter" class="places-fs-chapter"></div>
         <div id="places-fs-hits"></div>
         <div id="places-fs-onmap"></div>
+        <button type="button" id="places-fs-copy-route" class="places-fs-add-btn" style="margin-top:0.5rem">Copy route summary</button>
       </div>
       <div class="places-fs-notes" id="places-fs-notes" hidden>
         <p class="theme-note">${escapeHtml(place.featureType || 'Place')}${hasCoord ? ' · ' + origin.lat.toFixed(4) + ', ' + origin.lon.toFixed(4) : ''}</p>
@@ -393,8 +457,70 @@ function openPlaceMapScreen(place) {
     </div>
   `);
   mapOverlay.classList.add('places-fs-overlay');
-  function closeMap() { closeOverlay(mapOverlay); }
+  const miniBar = document.createElement('div');
+  miniBar.className = 'map-mini-bar';
+  miniBar.hidden = true;
+  miniBar.innerHTML = '<button type="button" class="map-mini-restore" id="map-mini-restore">Show map</button>' +
+    '<span class="map-mini-label" id="map-mini-label"></span>' +
+    '<button type="button" class="map-mini-close" id="map-mini-close">Close</button>';
+  document.body.appendChild(miniBar);
+
+  function sessionSummary() {
+    let extraNames = [];
+    try {
+      if (Array.isArray(extras)) extraNames = extras.map((ex) => ex.name).filter(Boolean);
+    } catch (_) {
+      extraNames = [];
+    }
+    const parts = [name].concat(extraNames);
+    return parts.join(' → ') + (extraNames.length ? ' · ' + extraNames.length + ' stop' + (extraNames.length === 1 ? '' : 's') : '');
+  }
+
+  function refreshMiniLabel() {
+    const lab = miniBar.querySelector('#map-mini-label');
+    if (lab) lab.textContent = sessionSummary();
+  }
+
+  function restoreMap() {
+    mapOverlay.classList.remove('is-minimized');
+    miniBar.hidden = true;
+    setTimeout(() => {
+      if (mapObj && mapObj.invalidateSize) mapObj.invalidateSize();
+    }, 60);
+    setTimeout(() => {
+      if (mapObj && mapObj.invalidateSize) mapObj.invalidateSize();
+    }, 250);
+  }
+
+  function minimizeMap() {
+    mapOverlay.classList.add('is-minimized');
+    refreshMiniLabel();
+    miniBar.hidden = false;
+  }
+
+  function closeMap() {
+    if (activeMapSession && activeMapSession.overlay === mapOverlay) activeMapSession = null;
+    if (miniBar.parentNode) miniBar.parentNode.removeChild(miniBar);
+    closeOverlay(mapOverlay);
+  }
+
+  activeMapSession = {
+    overlay: mapOverlay,
+    summary: sessionSummary,
+    restore: restoreMap,
+    close: closeMap,
+    refreshLabel: refreshMiniLabel
+  };
+
   mapOverlay.querySelectorAll('.places-fs-close').forEach((btn) => { btn.onclick = closeMap; });
+  const minBtn = $('#places-fs-min-btn', mapOverlay);
+  if (minBtn) minBtn.onclick = minimizeMap;
+  const miniRestore = miniBar.querySelector('#map-mini-restore');
+  const miniClose = miniBar.querySelector('#map-mini-close');
+  if (miniRestore) miniRestore.onclick = restoreMap;
+  if (miniClose) miniClose.onclick = closeMap;
+  const miniLab = miniBar.querySelector('#map-mini-label');
+  if (miniLab) miniLab.textContent = name;
   const notesBtn = $('#places-fs-notes-btn', mapOverlay);
   const notesEl = $('#places-fs-notes', mapOverlay);
   const addBtn = $('#places-fs-add-btn', mapOverlay);
@@ -404,6 +530,17 @@ function openPlaceMapScreen(place) {
   const qEl = $('#places-fs-q', mapOverlay);
   const hitsEl = $('#places-fs-hits', mapOverlay);
   const onMapEl = $('#places-fs-onmap', mapOverlay);
+  const legsBtn = $('#places-fs-legs-btn', mapOverlay);
+  let legsOpen = false;
+  function setLegsOpen(open) {
+    legsOpen = !!open;
+    if (distEl) {
+      if (legsOpen && ((extras && extras.length) || lockedRoutes.length)) distEl.removeAttribute('hidden');
+      else distEl.setAttribute('hidden', '');
+    }
+    if (legsBtn) legsBtn.textContent = legsOpen ? 'Hide distances' : 'Distances';
+  }
+  if (legsBtn) legsBtn.onclick = () => setLegsOpen(!legsOpen);
 
   function setPanel(which) {
     if (notesEl) {
@@ -420,37 +557,249 @@ function openPlaceMapScreen(place) {
   }
   if (notesBtn) notesBtn.onclick = () => setPanel(notesEl && notesEl.hasAttribute('hidden') ? 'notes' : null);
   if (addBtn) addBtn.onclick = () => setPanel(addEl && addEl.hasAttribute('hidden') ? 'add' : null);
+
+  // Populate one-tap chapter places for easy add
+  (async function loadChapterAddList() {
+    const box = $('#places-fs-chapter', mapOverlay);
+    if (!box) return;
+    try {
+      let withCoord = [];
+      try {
+        const chap = await theoFetchJson(THEO_API + "/" + encodeURIComponent(bible.toApiBookCode(currentBookId)) + "/" + currentChapter + ".json");
+        const places = (chap.chapter && chap.chapter.places) || [];
+        withCoord = places.filter((p) => placeCoords(p));
+      } catch (_) {}
+      if (!withCoord.length) {
+        box.innerHTML = '<p class="theme-note">No other mapped places found in this chapter.</p>';
+        return;
+      }
+      box.innerHTML = '<p class="theme-step">From this chapter (tap to add)</p>' +
+        withCoord.map((p) => {
+          const label = placeDisplayName(p);
+          return `<button type="button" class="place-hit" data-id="${escapeHtml(p.id)}" data-name="${escapeHtml(label)}"><strong>${escapeHtml(label)}</strong> <span>v. ${(p.verses||[]).join(',')}</span></button>`;
+        }).join('');
+      box.querySelectorAll('.place-hit').forEach((btn) => {
+        btn.onclick = () => addById(btn.dataset.id, btn.dataset.name);
+      });
+    } catch (_) {
+      box.innerHTML = '<p class="theme-note">Chapter list unavailable.</p>';
+    }
+  })();
+
+  const copyRouteBtn = $('#places-fs-copy-route', mapOverlay);
+  if (copyRouteBtn) {
+    copyRouteBtn.onclick = async () => {
+      const names = [name].concat(extras.map((e) => e.name));
+      let miles = 0;
+      const pts = [origin].concat(extras.map((e) => e.coord)).filter(Boolean);
+      for (let i = 1; i < pts.length; i++) miles += haversineMiles(pts[i-1], pts[i]);
+      const summary = 'Route in ' + (bible.CANONICAL_BOOKS.find(b => b.id === currentBookId) || {}).name + ' ' + currentChapter + ':\n' +
+        names.map((n, i) => (i+1) + '. ' + n).join('\n') +
+        (pts.length >= 2 ? '\nStraight-line total: ' + formatMilesKm(miles) + ' (not road distance).' : '');
+      try {
+        await navigator.clipboard.writeText(summary);
+        copyRouteBtn.textContent = 'Copied';
+        setTimeout(() => { copyRouteBtn.textContent = 'Copy route summary'; }, 1500);
+      } catch (_) {
+        prompt('Copy this route summary:', summary);
+      }
+    };
+  }
+
   const picBtn = $('#places-fs-pic-btn', mapOverlay);
   if (picBtn) {
     if (!chapterPicture()) picBtn.setAttribute('hidden', '');
     else picBtn.onclick = () => openChapterPicture();
   }
 
-  if (!hasCoord) return;
 
-  const extras = [];
-  let mapObj = null;
-  let lineLayer = null;
-  const MAX_EXTRAS = 5;
-
-  function originId() {
-    return String(place.id || name);
+  const saveImgBtn = $('#places-fs-save-img', mapOverlay);
+  if (saveImgBtn) {
+    saveImgBtn.onclick = async () => {
+      saveImgBtn.textContent = 'Saving…';
+      saveImgBtn.disabled = true;
+      try {
+        if (typeof html2canvas === 'undefined') {
+          await new Promise((resolve, reject) => {
+            const s = document.createElement('script');
+            s.src = './html2canvas.min.js';
+            s.onload = resolve;
+            s.onerror = reject;
+            document.head.appendChild(s);
+          });
+        }
+        const mapEl = document.getElementById('places-fs-map');
+        if (!mapEl) throw new Error('no map');
+        const compass = mapEl.parentElement && mapEl.parentElement.querySelector('.places-compass');
+        const legsWasOpen = legsOpen;
+        setLegsOpen(false);
+        if (compass) compass.style.display = 'none';
+        if (mapObj && mapObj.invalidateSize) mapObj.invalidateSize();
+        if (typeof fitAll === 'function') fitAll();
+        await new Promise((r) => setTimeout(r, 350));
+        // Hide Leaflet marker/line panes so html2canvas cannot misplace them.
+        const hideSel = ['.leaflet-marker-pane', '.leaflet-tooltip-pane', '.leaflet-overlay-pane', '.leaflet-shadow-pane'];
+        const hidden = [];
+        hideSel.forEach((sel) => {
+          mapEl.querySelectorAll(sel).forEach((el) => {
+            hidden.push([el, el.style.display]);
+            el.style.display = 'none';
+          });
+        });
+        const mapCanvas = await html2canvas(mapEl, {
+          useCORS: true,
+          allowTaint: false,
+          backgroundColor: '#d8d4c8',
+          scale: 2
+        });
+        hidden.forEach(([el, prev]) => { el.style.display = prev; });
+        if (compass) compass.style.display = '';
+        if (legsWasOpen) setLegsOpen(true);
+        const blocks = routeBlocks();
+        if (!blocks.length) throw new Error('no route');
+        const legendLines = [];
+        blocks.forEach((rt) => {
+          legendLines.push(rt.name);
+          rt.stops.forEach((s, i) => legendLines.push('  ' + (i + 1) + '. ' + s.name));
+        });
+        const legendH = Math.max(64, 28 + legendLines.length * 32);
+        const out = document.createElement('canvas');
+        out.width = mapCanvas.width;
+        out.height = mapCanvas.height + legendH;
+        const ctx = out.getContext('2d');
+        ctx.fillStyle = '#0f1724';
+        ctx.fillRect(0, 0, out.width, out.height);
+        ctx.drawImage(mapCanvas, 0, 0);
+        const scale = mapCanvas.width / Math.max(1, mapEl.clientWidth || mapCanvas.width);
+        function pt(coord) {
+          if (!mapObj || !coord) return null;
+          const p = mapObj.latLngToContainerPoint([coord.lat, coord.lon]);
+          return { x: p.x * scale, y: p.y * scale };
+        }
+        blocks.forEach((rt) => {
+          const drawn = rt.stops.map((s) => pt(s.coord)).filter(Boolean);
+          if (drawn.length >= 2) {
+            ctx.beginPath();
+            ctx.strokeStyle = rt.color || '#2a6f97';
+            ctx.lineWidth = 6;
+            ctx.lineJoin = 'round';
+            ctx.lineCap = 'round';
+            drawn.forEach((p, i) => { if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y); });
+            ctx.stroke();
+          }
+          drawn.forEach((p, i) => {
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, i === 0 ? 18 : 15, 0, Math.PI * 2);
+            ctx.fillStyle = rt.color || '#4a9fd8';
+            ctx.fill();
+            ctx.lineWidth = 3;
+            ctx.strokeStyle = '#111';
+            ctx.stroke();
+            ctx.fillStyle = '#fff';
+            ctx.font = 'bold 18px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(String(i + 1), p.x, p.y + 1);
+          });
+        });
+        ctx.fillStyle = '#e8e4d8';
+        ctx.font = 'bold 26px sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
+        legendLines.forEach((line, i) => {
+          ctx.fillText(line, 28, mapCanvas.height + 36 + i * 32);
+        });
+        out.toBlob(async (blob) => {
+          if (!blob) throw new Error('blob failed');
+          const filename = (name || 'map').replace(/[^a-z0-9]+/gi, '-').toLowerCase() + '-map.png';
+          // Prefer clipboard on Chromebook / Chrome
+          try {
+            if (navigator.clipboard && window.ClipboardItem) {
+              await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+              saveImgBtn.textContent = 'Copied to clipboard';
+              setTimeout(() => { saveImgBtn.textContent = 'Save image'; saveImgBtn.disabled = false; }, 2000);
+              return;
+            }
+          } catch (_) {}
+          // Fallback download
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = filename;
+          document.body.appendChild(a);
+          a.click();
+          setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 100);
+          saveImgBtn.textContent = 'Downloaded';
+          setTimeout(() => { saveImgBtn.textContent = 'Save image'; saveImgBtn.disabled = false; }, 2000);
+        }, 'image/png');
+      } catch (err) {
+        saveImgBtn.textContent = 'Failed — try again';
+        setTimeout(() => { saveImgBtn.textContent = 'Save image'; saveImgBtn.disabled = false; }, 2500);
+        console.error(err);
+      }
+    };
   }
 
+  const extras = [];
+  const lockedRoutes = [];
+  const routeColors = ['#c62828', '#1565c0', '#c9a227', '#2e7d32', '#6a1b9a'];
+  let mapObj = null;
+  let lineLayer = null;
+  const MAX_EXTRAS = 12;
+
+  function originId() {
+    return String(originIdValue || name || '');
+  }
+
+  function routeBlocks() {
+    const blocks = lockedRoutes.map((rt) => ({ name: rt.name, color: rt.color, stops: rt.stops.slice() }));
+    if (origin) {
+      blocks.push({
+        name: name || 'Current',
+        color: '#2a6f97',
+        stops: [{ id: originIdValue, name: name, coord: origin }].concat(extras.map((ex) => ({ id: ex.id, name: ex.name, coord: ex.coord })))
+      });
+    }
+    return blocks;
+  }
+  function paintRouteNotes() {
+    const host = $('#places-fs-route-notes', mapOverlay);
+    if (!host) return;
+    const blocks = routeBlocks();
+    if (!blocks.length) {
+      host.innerHTML = '<p class="theme-note">No route yet. Set a start, then add stops in order.</p>';
+      return;
+    }
+    host.innerHTML = blocks.map((rt) => {
+      let total = 0;
+      const lines = rt.stops.map((s, i) => {
+        if (i) total += haversineMiles(rt.stops[i - 1].coord, s.coord);
+        return '<div>' + (i + 1) + '. ' + escapeHtml(s.name) + '</div>';
+      }).join('');
+      const totalLine = rt.stops.length >= 2
+        ? '<div style="margin-top:0.2rem;font-weight:600">Total in order: ' + formatMilesKm(total) + ' · ' + walkEstimate(total) + '</div>'
+        : '';
+      return '<div style="margin:0 0 0.8rem"><p class="theme-step" style="margin:0 0 0.25rem">' + escapeHtml(rt.name) + '</p>' + lines + totalLine + '</div>';
+    }).join('');
+  }
   function refreshChrome() {
     if (titleEl) {
       titleEl.textContent = extras.length
         ? name + ' + ' + extras.length
         : name;
     }
+    if (activeMapSession && activeMapSession.overlay === mapOverlay && typeof activeMapSession.refreshLabel === 'function') {
+      activeMapSession.refreshLabel();
+    }
     if (onMapEl) {
       if (!extras.length) {
         onMapEl.innerHTML = `<p class="theme-note">On map: ${escapeHtml(name)} (gold). Search, then tap a result.</p>`;
       } else {
         onMapEl.innerHTML = extras.map((ex, i) => {
-          const miles = haversineMiles(origin, ex.coord);
+          const prev = i === 0 ? origin : extras[i - 1].coord;
+          const miles = haversineMiles(prev, ex.coord);
           return `<div class="places-fs-onitem">
-            <span>${escapeHtml(ex.name)} · ${formatMilesKm(miles)}</span>
+            <span>${i + 1}. ${escapeHtml(ex.name)} · ${formatMilesKm(miles)} from previous</span>
             <button type="button" class="places-fs-remove" data-i="${i}">Remove</button>
           </div>`;
         }).join('');
@@ -460,22 +809,38 @@ function openPlaceMapScreen(place) {
       }
     }
     if (distEl) {
-      if (!extras.length) {
+      const blocks = routeBlocks();
+      if (!blocks.length) {
         distEl.setAttribute('hidden', '');
         distEl.textContent = '';
       } else {
-        distEl.removeAttribute('hidden');
-        distEl.innerHTML = extras.map((ex) => {
-          const miles = haversineMiles(origin, ex.coord);
-          return `<div>${escapeHtml(name)} → ${escapeHtml(ex.name)}: ${formatMilesKm(miles)} · ${walkEstimate(miles)}</div>`;
+        if (legsOpen) distEl.removeAttribute('hidden');
+        else distEl.setAttribute('hidden', '');
+        distEl.innerHTML = blocks.map((rt) => {
+          let total = 0;
+          const legs = [];
+          for (let i = 1; i < rt.stops.length; i++) {
+            const miles = haversineMiles(rt.stops[i - 1].coord, rt.stops[i].coord);
+            total += miles;
+            legs.push('<div>' + i + '. ' + escapeHtml(rt.stops[i - 1].name) + ' → ' + escapeHtml(rt.stops[i].name) + ': ' + formatMilesKm(miles) + ' · ' + walkEstimate(miles) + '</div>');
+          }
+          const totalLine = rt.stops.length >= 2
+            ? '<div style="margin-top:0.2rem;font-weight:600">Total in order: ' + formatMilesKm(total) + ' · ' + walkEstimate(total) + '</div>'
+            : '<div>Start only.</div>';
+          return '<div style="margin:0.35rem 0 0.55rem"><strong>' + escapeHtml(rt.name) + '</strong>' + legs.join('') + totalLine + '</div>';
         }).join('');
       }
     }
+    paintRouteNotes();
   }
 
   function fitAll() {
     if (!mapObj || !window.L) return;
-    const pts = [[origin.lat, origin.lon]].concat(extras.map((ex) => [ex.coord.lat, ex.coord.lon]));
+    const pts = [];
+    lockedRoutes.forEach((rt) => rt.stops.forEach((s) => pts.push([s.coord.lat, s.coord.lon])));
+    if (origin) pts.push([origin.lat, origin.lon]);
+    extras.forEach((ex) => pts.push([ex.coord.lat, ex.coord.lon]));
+    if (!pts.length) { mapObj.setView([31.5, 35.1], 8); return; }
     if (pts.length === 1) mapObj.setView(pts[0], 11);
     else mapObj.fitBounds(pts, { padding: [48, 48], maxZoom: 12 });
   }
@@ -486,33 +851,48 @@ function openPlaceMapScreen(place) {
       mapObj.removeLayer(lineLayer);
       lineLayer = null;
     }
-    if (!extras.length) return;
+    if (!origin || !extras.length) return;
     lineLayer = window.L.layerGroup();
-    extras.forEach((ex) => {
-      window.L.polyline(
-        [[origin.lat, origin.lon], [ex.coord.lat, ex.coord.lon]],
-        { color: '#2a6f97', weight: 3, opacity: 0.85 }
-      ).addTo(lineLayer);
-    });
+    const path = [[origin.lat, origin.lon]].concat(extras.map((ex) => [ex.coord.lat, ex.coord.lon]));
+    if (path.length >= 2) {
+      window.L.polyline(path, {
+        color: '#2a6f97',
+        weight: 4,
+        opacity: 0.9
+      }).addTo(lineLayer);
+    }
     lineLayer.addTo(mapObj);
   }
 
+  const routeMarkers = [];
+  const tipDirs = ['right', 'left', 'top', 'bottom'];
+  function markerLabel(index, full) {
+    return full ? ((index + 1) + ' ' + routeMarkers[index].name) : String(index + 1);
+  }
+  function relabelMarkers(full) {
+    routeMarkers.forEach((m, i) => {
+      if (m.marker && m.marker.setTooltipContent) m.marker.setTooltipContent(markerLabel(i, full));
+    });
+  }
   function addMarker(L, coord, label, gold) {
+    const index = routeMarkers.length;
     const marker = L.circleMarker([coord.lat, coord.lon], {
-      radius: gold ? 12 : 10,
+      radius: gold ? 13 : 11,
       color: gold ? '#8a6d12' : '#1d4f70',
       weight: 3,
       fillColor: gold ? '#c9a227' : '#4a9fd8',
       fillOpacity: 1
     }).addTo(mapObj);
-    marker.bindTooltip(label, {
+    marker.bindTooltip(String(index + 1), {
       permanent: true,
-      direction: 'right',
-      offset: [14, 0],
+      direction: tipDirs[index % tipDirs.length],
+      offset: [12, 0],
       className: gold ? 'place-en-label' : 'place-en-label place-en-label-alt',
       opacity: 1
     });
     if (gold) marker.on('click', () => setPanel('notes'));
+    routeMarkers.push({ marker, name: label, gold });
+    relabelMarkers(false);
     return marker;
   }
 
@@ -526,11 +906,62 @@ function openPlaceMapScreen(place) {
     fitAll();
   }
 
+  let lockedLayer = null;
+  function drawLocked() {
+    if (!mapObj || !window.L) return;
+    if (lockedLayer) { mapObj.removeLayer(lockedLayer); lockedLayer = null; }
+    if (!lockedRoutes.length) return;
+    lockedLayer = window.L.layerGroup();
+    lockedRoutes.forEach((rt) => {
+      const path = rt.stops.map((s) => [s.coord.lat, s.coord.lon]);
+      if (path.length >= 2) {
+        window.L.polyline(path, { color: rt.color, weight: 4, opacity: 0.9 }).addTo(lockedLayer);
+      }
+      rt.stops.forEach((s, i) => {
+        const m = window.L.circleMarker([s.coord.lat, s.coord.lon], {
+          radius: i === 0 ? 11 : 9,
+          color: rt.color,
+          weight: 2,
+          fillColor: rt.color,
+          fillOpacity: 0.85
+        }).addTo(lockedLayer);
+        m.bindTooltip(rt.name + ' ' + (i + 1), { permanent: true, direction: 'right', offset: [10, 0], className: 'place-en-label' });
+      });
+    });
+    lockedLayer.addTo(mapObj);
+  }
+  function lockCurrentRoute() {
+    if (!origin) {
+      showAppStatus('Set a start before starting another route.', 'fail');
+      return;
+    }
+    const suggested = ['Saul', 'Philistines', 'David', 'Route'][lockedRoutes.length] || ('Route ' + (lockedRoutes.length + 1));
+    const label = prompt('Name this route (one army):', suggested);
+    if (!label) return;
+    const stops = [{ id: originIdValue, name: name, coord: origin }].concat(extras.map((ex) => ({ id: ex.id, name: ex.name, coord: ex.coord })));
+    lockedRoutes.push({ name: label.trim() || suggested, color: routeColors[lockedRoutes.length % routeColors.length], stops });
+    extras.forEach((ex) => { if (ex.marker && mapObj) mapObj.removeLayer(ex.marker); });
+    extras.length = 0;
+    routeMarkers.forEach((m) => { if (m.marker && mapObj) mapObj.removeLayer(m.marker); });
+    routeMarkers.length = 0;
+    origin = null;
+    originIdValue = '';
+    name = 'New route';
+    hasCoord = false;
+    drawLocked();
+    redrawLines();
+    refreshChrome();
+    if (titleEl) titleEl.textContent = 'New route';
+    showAppStatus(label.trim() + ' kept. Set the next army’s start.', 'ok');
+  }
+  const newRouteBtn = $('#places-fs-new-route', mapOverlay);
+  if (newRouteBtn) newRouteBtn.onclick = lockCurrentRoute;
+
   async function addById(placeId, fallbackName) {
-    if (String(placeId) === originId()) return;
+    if (origin && String(placeId) === originId()) return;
     if (extras.some((ex) => String(ex.id) === String(placeId))) return;
     if (extras.length >= MAX_EXTRAS) {
-      if (hitsEl) hitsEl.innerHTML = `<p class="theme-note">Five added places is the limit. Remove one first.</p>`;
+      if (hitsEl) hitsEl.innerHTML = `<p class="theme-note">Twelve added places is the limit. Remove one first.</p>`;
       return;
     }
     if (hitsEl) hitsEl.innerHTML = `<p class="theme-note">Adding ${escapeHtml(fallbackName || placeId)}…</p>`;
@@ -541,6 +972,21 @@ function openPlaceMapScreen(place) {
       const label = placeDisplayName(p) || fallbackName || placeId;
       if (!coord) {
         if (hitsEl) hitsEl.innerHTML = `<p class="theme-note">${escapeHtml(label)} has no coordinates.</p>`;
+        return;
+      }
+      if (!origin) {
+        origin = coord;
+        originIdValue = String(p.id || placeId);
+        name = label;
+        hasCoord = true;
+        addMarker(window.L, coord, label, true);
+        if (titleEl) titleEl.textContent = name;
+        redrawLines();
+        refreshChrome();
+        fitAll();
+        if (hitsEl) hitsEl.innerHTML = '';
+        if (qEl) qEl.value = '';
+        showAppStatus('Start set: ' + label + '. Add the next stop.', 'ok');
         return;
       }
       const marker = addMarker(window.L, coord, label, false);
@@ -599,12 +1045,14 @@ function openPlaceMapScreen(place) {
   ensureLeaflet().then((L) => {
     const el = $('#places-fs-map', mapOverlay);
     if (!el || !L) return;
-    mapObj = L.map(el, { zoomControl: true, attributionControl: true }).setView([origin.lat, origin.lon], 11);
+    const start = origin ? [origin.lat, origin.lon] : [31.5, 35.1];
+    const zoom = origin ? 11 : 8;
+    mapObj = L.map(el, { zoomControl: true, attributionControl: true }).setView(start, zoom);
     L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}', {
       maxZoom: 19,
       attribution: 'Tiles &copy; Esri'
     }).addTo(mapObj);
-    addMarker(L, origin, name, true);
+    if (origin) addMarker(L, origin, name, true);
     const size = () => mapObj && mapObj.invalidateSize();
     setTimeout(size, 50);
     setTimeout(size, 250);
@@ -622,6 +1070,8 @@ function openPlaceMapScreen(place) {
 const APP_PASSWORD = 'KJV-Study-Private';
 
 function checkPassword() {
+  // Password gate removed — always allow entry
+  return Promise.resolve(true);
   if (localStorage.getItem('kjv-unlocked') === 'yes') return true;
 
   return new Promise((resolve) => {
@@ -679,6 +1129,30 @@ let settings = { fontSize: 1.35, lineHeight: 1.75, highContrast: false };
 let navStack = []; // origin stack for Search + Cross-ref back navigation
 let reopenResearchTheme = false; // after a Theme verse hop, Back reopens Theme
 let reopenResearchPlaces = false; // Tools → Places opens the chapter place list
+let resumeGeneralNote = null; // draft to restore when returning from Chapter study / Research
+let activeMapSession = null;
+
+function mapSessionLabel() {
+  if (!activeMapSession || typeof activeMapSession.summary !== 'function') return '';
+  return activeMapSession.summary();
+}
+
+function openBlankMap() {
+  openPlaceMapScreen({ id: '', kjvName: 'New route', name: 'New route', blank: true });
+}
+
+function restoreActiveMap() {
+  if (!activeMapSession || typeof activeMapSession.restore !== 'function') {
+    openBlankMap();
+    return;
+  }
+  activeMapSession.restore();
+}
+
+function closeActiveMap() {
+  if (activeMapSession && typeof activeMapSession.close === 'function') activeMapSession.close();
+}
+
 /** Last Search overlay session (query + which list you were in). Memory + sessionStorage only. */
 let searchSession = {
   query: '',
@@ -686,6 +1160,11 @@ let searchSession = {
   selectedBookId: null,
   selectedSubjectId: null
 };
+let lastDictTerm = '';
+try {
+  const rawD = sessionStorage.getItem('kjv-last-dict');
+  if (rawD) lastDictTerm = String(JSON.parse(rawD) || '');
+} catch (_) {}
 /** Ordered study trail workbench. Session only. Named saves go to IndexedDB. */
 let studyTrail = { nodes: [], undo: [] };
 try {
@@ -802,6 +1281,7 @@ async function init() {
 
   settings = await storage.getSettings();
   applySettings();
+  try { await storage.collapseDuplicateSummaryNotes(); } catch (_) {}
 
   books = await bible.loadSampleIfEmpty();
   const last = await storage.getLastPosition();
@@ -814,6 +1294,7 @@ async function init() {
   }
 
   renderShell();
+  setupVerseNavDelegation();
   if (currentBookId) {
     await renderChapter(currentBookId, currentChapter);
   } else {
@@ -822,6 +1303,7 @@ async function init() {
 }
 
 function renderShell() {
+  installTypingScrollGuard();
   const app = $('#app');
   app.innerHTML = `
     <div id="chrome" class="chrome">
@@ -837,7 +1319,7 @@ function renderShell() {
         <button type="button" id="btn-colors" title="Color Index">Colors</button>
         <button type="button" id="btn-review" title="Review by color">Review</button>
         <button type="button" id="btn-help" title="Help">Help</button>
-        <button type="button" id="btn-summary" title="Chapter summary">Summary</button>
+        <button type="button" id="btn-summary" title="Chapter study">Chapter study</button>
         <button type="button" id="btn-dict" title="Dictionary">Dict</button>
         <button type="button" id="btn-research" title="Commentary / Research">Research</button>
         <button type="button" id="btn-context" title="Book / Chapter Context">Context</button>
@@ -846,22 +1328,25 @@ function renderShell() {
         <button type="button" id="btn-next-ch" aria-label="Next chapter">▶</button>
       </div>
       <div class="version-bar">v${APP_VERSION}</div>
-      <div class="anchor-bar" id="anchor-bar">
-        <button type="button" id="btn-go-anchor" title="Return to Anchor">Anchor</button>
-        <span id="anchor-label">Not set</span>
-        <button type="button" id="btn-set-anchor" title="Set Anchor to the verse on screen">Set Anchor here</button>
-        <button type="button" id="btn-undo-anchor" hidden>Undo</button>
-      </div>
     </div>
-    <button type="button" id="chrome-reveal" class="chrome-reveal" aria-label="Show controls" hidden>☰ Controls</button>
+    <div id="left-pills" class="left-pills" hidden>
+      <button type="button" id="chrome-reveal" class="pill-btn chrome-reveal" aria-label="Show controls">☰ Controls</button>
+      <button type="button" id="nav-back" class="pill-btn nav-back" aria-label="Back to previous verse" hidden>← Back</button>
+      <button type="button" id="anchor-chip" class="pill-btn anchor-chip" hidden title="Return to Anchor">Anchor</button>
+      <button type="button" id="last-search-chip" class="pill-btn" hidden title="Return to last search">Search</button>
+      <button type="button" id="last-dict-chip" class="pill-btn" hidden title="Return to last dictionary">Dict</button>
+      <button type="button" id="last-trail-chip" class="pill-btn" hidden title="Open study trail">Trail</button>
+    </div>
     <button type="button" id="summary-chip" class="summary-chip" hidden title="Open minimized summary">Summary</button>
-    <button type="button" id="anchor-chip" class="anchor-chip" hidden title="Return to Anchor">Anchor</button>
-    <button type="button" id="nav-back" class="nav-back" aria-label="Back to previous verse" hidden>← Back</button>
     <div id="chain-read-bar" class="chain-read-bar" hidden>
       <button type="button" id="chain-bar-list">List</button>
       <span id="chain-bar-label">Chain</span>
       <button type="button" id="chain-bar-next">Next</button>
       <button type="button" id="chain-bar-x" aria-label="Close chain">×</button>
+    </div>
+    <div id="notes-return-bar" class="notes-return-bar" hidden>
+      <button type="button" id="notes-return-btn">Back to notes</button>
+      <button type="button" id="notes-return-x" aria-label="Dismiss back to notes">×</button>
     </div>
     <main id="main"></main>
   `;
@@ -899,10 +1384,21 @@ function renderShell() {
   if (setA) setA.onclick = () => setAnchorHere();
   if (undoA) undoA.onclick = () => undoAnchor();
   if (chipA) chipA.onclick = () => goAnchor();
+  const searchChip = document.getElementById('last-search-chip');
+  const dictChip = document.getElementById('last-dict-chip');
+  const trailChip = document.getElementById('last-trail-chip');
+  if (searchChip) searchChip.onclick = () => { if ((searchSession.query || '').trim()) openSearch(); };
+  if (dictChip) dictChip.onclick = () => { if (lastDictTerm) openDictionary(lastDictTerm); };
+  if (trailChip) trailChip.onclick = () => { if (studyTrail.nodes.length) openStudyTrail(); };
   const sumChip = document.getElementById('summary-chip');
   if (sumChip) sumChip.onclick = () => reopenMinimizedSummary();
+  const notesBack = document.getElementById('notes-return-btn');
+  const notesBackX = document.getElementById('notes-return-x');
+  if (notesBack) notesBack.onclick = () => returnToVerseNotes();
+  if (notesBackX) notesBackX.onclick = () => dismissVerseNotesReturn();
+  updateNotesReturnBar();
   const sumBtn = document.getElementById('btn-summary');
-  if (sumBtn) sumBtn.onclick = () => openChapterSummary();
+  if (sumBtn) sumBtn.onclick = () => openChapterStudy();
   updateAnchorUI();
   const listBtn = document.getElementById('chain-bar-list');
   const nextBtn = document.getElementById('chain-bar-next');
@@ -915,6 +1411,7 @@ function renderShell() {
   updateNavBackButton();
   updateTrailChip();
   updateChainReadBar();
+  migrateExistingNoteRanges().catch(() => {});
 }
 
 let chromeHidden = false;
@@ -933,11 +1430,11 @@ function pauseChromeHide(ms) {
 
 function showChrome() {
   const chrome = document.getElementById('chrome');
-  const reveal = document.getElementById('chrome-reveal');
+  const left = document.getElementById('left-pills');
   if (!chrome) return;
   chrome.classList.remove('chrome-hidden');
   document.body.classList.remove('chrome-is-hidden');
-  if (reveal) reveal.hidden = true;
+  if (left) left.hidden = true;
   chromeHidden = false;
   updateAnchorUI();
 }
@@ -960,12 +1457,13 @@ function hideChrome() {
   // Never hide while an overlay panel is open
   if (document.querySelector('.overlay')) return;
   const chrome = document.getElementById('chrome');
-  const reveal = document.getElementById('chrome-reveal');
+  const left = document.getElementById('left-pills');
   if (!chrome) return;
   chrome.classList.add('chrome-hidden');
   document.body.classList.add('chrome-is-hidden');
-  if (reveal) reveal.hidden = false;
+  if (left) left.hidden = false;
   chromeHidden = true;
+  updateLeftPills();
   updateAnchorUI();
 }
 
@@ -1001,6 +1499,7 @@ function updateNavBackButton() {
   } else {
     btn.hidden = true;
   }
+  updateLeftPills();
 }
 
 function persistAnchor() {
@@ -1063,6 +1562,34 @@ function updateAnchorUI() {
     chip.disabled = !readingAnchor;
   }
   if (undoBtn) undoBtn.hidden = !previousAnchor;
+  updateLeftPills();
+}
+
+function updateLeftPills() {
+  const left = document.getElementById('left-pills');
+  if (!left) return;
+  left.hidden = !chromeHidden;
+
+  const searchBtn = document.getElementById('last-search-chip');
+  const dictBtn = document.getElementById('last-dict-chip');
+  const trailBtn = document.getElementById('last-trail-chip');
+
+  const q = (searchSession.query || '').trim();
+  if (searchBtn) {
+    searchBtn.hidden = !q || q.length < 2;
+    searchBtn.textContent = q ? ('Search · ' + (q.length > 18 ? q.slice(0, 16) + '…' : q)) : 'Search';
+  }
+
+  if (dictBtn) {
+    dictBtn.hidden = !lastDictTerm;
+    dictBtn.textContent = lastDictTerm ? ('Dict · ' + lastDictTerm) : 'Dict';
+  }
+
+  if (trailBtn) {
+    const n = studyTrail.nodes.length;
+    trailBtn.hidden = !n;
+    trailBtn.textContent = n ? ('Trail · ' + n) : 'Trail';
+  }
 }
 
 async function goAnchor() {
@@ -1132,6 +1659,7 @@ function undoAnchor() {
 
 function persistSearchSession() {
   try { sessionStorage.setItem('kjv-search-session', JSON.stringify(searchSession)); } catch (_) {}
+  updateLeftPills();
 }
 
 function persistTrail() {
@@ -1277,6 +1805,7 @@ function trailPush(key, source) {
   });
   persistTrail();
   updateTrailChip();
+  updateLeftPills();
 }
 
 function trailRemove(id) {
@@ -1287,6 +1816,7 @@ function trailRemove(id) {
   studyTrail.nodes.splice(idx, 1);
   persistTrail();
   updateTrailChip();
+  updateLeftPills();
 }
 
 function trailReplace(id, newKey) {
@@ -1302,6 +1832,7 @@ function trailReplace(id, newKey) {
   };
   persistTrail();
   updateTrailChip();
+  updateLeftPills();
 }
 
 function trailUndo() {
@@ -1319,6 +1850,7 @@ function trailUndo() {
   }
   persistTrail();
   updateTrailChip();
+  updateLeftPills();
   return true;
 }
 
@@ -1605,9 +2137,10 @@ async function pageChapterNotes() {
     const key = bible.verseKey(book.id, currentChapter, v.number);
     const priv = (notes || []).find((n) => n && n.key === key);
     if (priv && (String(priv.text || '').trim() || (priv.imageIds || []).length)) {
+      const rangeLabel = priv.range ? fullRangeLabel(book.id, currentChapter, priv.range) : (title + ':' + v.number);
       blocks.push({
-        heading: title + ':' + v.number,
-        body: priv.text || '',
+        heading: '',
+        body: noteCopyWithRange(rangeLabel, priv.text || ''),
         images: await printImageUrls(priv.imageIds)
       });
     }
@@ -1619,9 +2152,10 @@ async function pageChapterNotes() {
         const meta = bible.CANONICAL_BOOKS.find((b) => b.id === p.bookId);
         return (meta ? meta.name : p.bookId) + ' ' + p.chapter + ':' + p.verse;
       });
+      const sharedRange = sh.range ? fullRangeLabel(book.id, currentChapter, sh.range) : ('Shared note — ' + refs.join(', '));
       blocks.push({
-        heading: 'Shared note — ' + refs.join(', '),
-        body: sh.text || '',
+        heading: '',
+        body: noteCopyWithRange(sharedRange, sh.text || ''),
         images: await printImageUrls(sh.imageIds)
       });
     }
@@ -1777,7 +2311,7 @@ function openSaveChainDialog(existing) {
       <label style="display:block;margin:0.4rem 0 0.25rem">Title</label>
       <input id="chain-title" class="search-box" value="${escapeHtml(seedTitle)}" placeholder="Name this chain">
       <label style="display:block;margin:0.7rem 0 0.25rem">Your explanation</label>
-      <textarea id="chain-note" class="note-input" placeholder="What this chain shows you">${escapeHtml(seedNote)}</textarea>
+      <textarea id="chain-note" class="note-input" placeholder="What this chain shows you" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">${escapeHtml(seedNote)}</textarea>
       ${noteImagesMarkup()}
       <div style="display:flex;flex-wrap:wrap;gap:0.45rem;margin-top:0.9rem">
         <button type="button" id="chain-save-go">${isUpdate ? 'Save' : 'Save chain'}</button>
@@ -2073,7 +2607,7 @@ async function openChainWorkshop(id) {
       <label style="display:block;margin:0.4rem 0 0.25rem">Title</label>
       <input id="chain-title" class="search-box" value="${escapeHtml(chain.title || '')}" placeholder="Name this chain">
       <label style="display:block;margin:0.7rem 0 0.25rem">Your explanation</label>
-      <textarea id="chain-note" class="note-input">${escapeHtml(chain.note || '')}</textarea>
+      <textarea id="chain-note" class="note-input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">${escapeHtml(chain.note || '')}</textarea>
       ${noteImagesMarkup()}
       <p style="margin:0.8rem 0 0.35rem;font-weight:700">Hops</p>
       <div id="ws-hops"></div>
@@ -2162,7 +2696,7 @@ function openStartChainFromVerse(key) {
       <label style="display:block;margin:0.4rem 0 0.25rem">Title</label>
       <input id="chain-title" class="search-box" value="" placeholder="Name this chain">
       <label style="display:block;margin:0.7rem 0 0.25rem">Your explanation</label>
-      <textarea id="chain-note" class="note-input" placeholder="What this chain shows you"></textarea>
+      <textarea id="chain-note" class="note-input" placeholder="What this chain shows you" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
       ${noteImagesMarkup()}
       <div style="margin-top:0.9rem"><button type="button" id="chain-start-go">Save chain</button></div>
     </div>
@@ -2701,6 +3235,204 @@ function installSelectionWatchers(main) {
   });
 }
 
+
+
+function structDraftKey(userKey) {
+  return 'kjv-struct-draft:' + userKey;
+}
+function loadStructDraft(userKey) {
+  try { return localStorage.getItem(structDraftKey(userKey)) || ''; } catch (_) { return ''; }
+}
+function saveStructDraft(userKey, text) {
+  try {
+    const key = structDraftKey(userKey);
+    if (text && String(text).trim()) localStorage.setItem(key, text);
+    else localStorage.removeItem(key);
+  } catch (_) {}
+}
+function clearStructDraft(userKey) {
+  try { localStorage.removeItem(structDraftKey(userKey)); } catch (_) {}
+}
+function wireStructDraftAutosave(textarea, userKey, overlay) {
+  if (!textarea) return;
+  let timer = null;
+  const persist = () => saveStructDraft(userKey, textarea.value || '');
+  const debounced = () => {
+    clearTimeout(timer);
+    timer = setTimeout(persist, 350);
+  };
+  textarea.addEventListener('input', debounced);
+  textarea.addEventListener('blur', persist);
+  const onVis = () => { if (document.visibilityState === 'hidden') persist(); };
+  const onUnload = () => persist();
+  document.addEventListener('visibilitychange', onVis);
+  window.addEventListener('beforeunload', onUnload);
+  // clean up when overlay closes
+  const origClose = overlay.querySelector('.search-close');
+  if (origClose) {
+    const prev = origClose.onclick;
+    origClose.onclick = (e) => {
+      persist();
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('beforeunload', onUnload);
+      if (prev) prev(e);
+    };
+  }
+  // also persist on any overlay removal via MutationObserver or just leave listeners (they are cheap)
+}
+
+async function openChapterStructure(book, chapterNum) {
+  if (!book) return;
+  const bookName = book.name;
+  const chapter = chapterNum;
+  const userKey = book.id + '.' + chapter;
+  const userRec = await storage.getLiteraryStructureUser(userKey).catch(() => null);
+  const staticData = getLiteraryStructure(bookName, chapter);
+
+  let displayText = '';
+  let isUser = false;
+  if (userRec && userRec.outlineText) {
+    displayText = userRec.outlineText;
+    isUser = true;
+  } else if (staticData && Array.isArray(staticData.outline) && staticData.outline.length) {
+    displayText = staticData.outline.map(item =>
+      (item.label || '') + '  ' + (item.range || '') + (item.note ? '  —  ' + item.note : '')
+    ).join('\n');
+  }
+
+  const draft = loadStructDraft(userKey);
+  const hasDraft = !!(draft && draft.trim());
+  const hasOutline = !!displayText;
+
+  let body = '';
+  if (hasOutline) {
+    body = '<pre style="white-space:pre-wrap;font-family:inherit;margin:0 0 0.8rem;line-height:1.4">' + escapeHtml(displayText) + '</pre>' +
+      '<div style="display:flex;gap:0.4rem;flex-wrap:wrap">' +
+        '<button type="button" id="struct-edit" style="flex:1;min-height:48px">Edit</button>' +
+        (isUser ? '<button type="button" id="struct-delete" class="quiet" style="flex:1;min-height:48px">Delete</button>' : '') +
+        '<button type="button" id="struct-copy" style="flex:1;min-height:48px">Copy outline</button>' +
+      '</div>';
+  } else {
+    body = '<p class="theme-note">No structure note for this chapter yet.</p>' +
+      (hasDraft ? '<p class="theme-note" style="margin:0 0 0.4rem">Restored unsaved outline.</p>' : '') +
+      '<textarea id="struct-input" style="width:100%;min-height:160px;margin:0.5rem 0;font-family:inherit;font-size:1rem;padding:0.4rem" placeholder="Paste or type an outline here…\n\nA  1:1-4  note\nB  1:5-8  note\nX  1:9-12  center\nB′ 1:13-16 note\nA′ 1:17-18 note">' + escapeHtml(hasDraft ? draft : '') + '</textarea>' +
+      '<div style="display:flex;gap:0.4rem;flex-wrap:wrap">' +
+        '<button type="button" id="struct-save" style="flex:1;min-height:48px">Save outline</button>' +
+        '<button type="button" id="struct-prompt" class="quiet" style="flex:1;min-height:48px">Copy AI prompt</button>' +
+      '</div>';
+  }
+
+  const overlay = showOverlay(
+    '<div class="panel" style="max-width:540px">' +
+      '<div class="search-header"><div class="search-header-top"><h2 class="search-title">Structure — ' + escapeHtml(bookName) + ' ' + chapter + '</h2>' +
+      '<button type="button" class="close search-close" aria-label="Close">×</button></div></div>' +
+      '<div class="search-body" style="padding:0.6rem 0.8rem">' + body + '</div></div>'
+  );
+  $('.search-close', overlay).onclick = () => closeOverlay(overlay);
+
+  const copyOutline = async (text) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      showAppStatus('Copied.', 'ok');
+    } catch (_) {
+      showAppStatus('Could not copy.', 'fail');
+    }
+  };
+
+  if (hasOutline) {
+    const copyBtn = $('#struct-copy', overlay);
+    if (copyBtn) copyBtn.onclick = () => copyOutline(bookName + ' ' + chapter + ' — Structure\n' + displayText);
+    const editBtn = $('#struct-edit', overlay);
+    if (editBtn) {
+      editBtn.onclick = () => {
+        closeOverlay(overlay);
+        openChapterStructureEditor(book, chapterNum, hasDraft ? draft : displayText);
+      };
+    }
+    const delBtn = $('#struct-delete', overlay);
+    if (delBtn) {
+      delBtn.onclick = async () => {
+        if (!confirm('Delete this structure outline?')) return;
+        await storage.deleteLiteraryStructure(userKey);
+        clearStructDraft(userKey);
+        showAppStatus('Structure deleted.', 'ok');
+        closeOverlay(overlay);
+      };
+    }
+  } else {
+    const saveBtn = $('#struct-save', overlay);
+    const input = $('#struct-input', overlay);
+    if (saveBtn && input) {
+      wireStructDraftAutosave(input, userKey, overlay);
+      saveBtn.onclick = async () => {
+        const text = (input.value || '').trim();
+        if (!text) {
+          showAppStatus('Nothing to save.', 'fail');
+          return;
+        }
+        await storage.saveLiteraryStructure(userKey, text);
+        clearStructDraft(userKey);
+        showAppStatus('Structure saved.', 'ok');
+        closeOverlay(overlay);
+      };
+    }
+    const promptBtn = $('#struct-prompt', overlay);
+    if (promptBtn) {
+      promptBtn.onclick = async () => {
+        const ch = book.chapters.find(c => c.number === chapterNum);
+        let chapterText = '';
+        if (ch && ch.verses) {
+          chapterText = ch.verses.map(v => v.number + ' ' + (v.text || '')).join('\n');
+        }
+        const prompt = 'You are a careful biblical literary analyst. Study the following KJV chapter for literary structure (concentric / chiastic / other clear patterns).\n\n' +
+          'Output ONLY a clean outline in this format, one item per line, no extra commentary:\n' +
+          'A  verses  short note\n' +
+          'B  verses  short note\n' +
+          'X  verses  center note\n' +
+          'B′ verses  short note\n' +
+          'A′ verses  short note\n\n' +
+          'If the structure is not concentric, use whatever labels best fit (A, B, C… or sections). Keep notes short.\n\n' +
+          'Chapter: ' + bookName + ' ' + chapter + '\n\n' +
+          chapterText;
+        await copyOutline(prompt);
+        showAppStatus('AI prompt copied. Paste it into any AI, then paste the result back here and Save.', 'ok');
+      };
+    }
+  }
+}
+
+function openChapterStructureEditor(book, chapterNum, initialText) {
+  const bookName = book.name;
+  const userKey = book.id + '.' + chapterNum;
+  const overlay = showOverlay(
+    '<div class="panel" style="max-width:540px">' +
+      '<div class="search-header"><div class="search-header-top"><h2 class="search-title">Edit Structure — ' + escapeHtml(bookName) + ' ' + chapterNum + '</h2>' +
+      '<button type="button" class="close search-close" aria-label="Close">×</button></div></div>' +
+      '<div class="search-body" style="padding:0.6rem 0.8rem">' +
+        '<textarea id="struct-edit-input" style="width:100%;min-height:200px;margin:0.5rem 0;font-family:inherit;font-size:1rem;padding:0.4rem">' + escapeHtml(initialText) + '</textarea>' +
+        '<div style="display:flex;gap:0.4rem">' +
+          '<button type="button" id="struct-edit-save" style="flex:1;min-height:48px">Save</button>' +
+          '<button type="button" id="struct-edit-cancel" class="quiet" style="flex:1;min-height:48px">Cancel</button>' +
+        '</div>' +
+      '</div></div>'
+  );
+  $('.search-close', overlay).onclick = () => closeOverlay(overlay);
+  $('#struct-edit-cancel', overlay).onclick = () => closeOverlay(overlay);
+  const editInput = $('#struct-edit-input', overlay);
+  wireStructDraftAutosave(editInput, userKey, overlay);
+  $('#struct-edit-save', overlay).onclick = async () => {
+    const text = (editInput.value || '').trim();
+    if (!text) {
+      showAppStatus('Nothing to save.', 'fail');
+      return;
+    }
+    await storage.saveLiteraryStructure(userKey, text);
+    clearStructDraft(userKey);
+    showAppStatus('Structure saved.', 'ok');
+    closeOverlay(overlay);
+  };
+}
+
 async function renderChapter(bookId, chapterNum, opts = {}) {
   const book = books.find(b => b.id === bookId);
   if (!book) return;
@@ -2735,6 +3467,7 @@ async function renderChapter(bookId, chapterNum, opts = {}) {
     : '';
   main.innerHTML = `
     <div class="chapter-header">${book.name} ${chapterNum}</div>
+    <div style="margin:0.4rem 0 0.6rem"><button type="button" id="btn-chapter-structure" class="quiet">Structure</button></div>
     ${kjvBanner}
     ${loadBanner}
     <div id="xref-load-bar" class="xref-load-bar">
@@ -2749,11 +3482,12 @@ async function renderChapter(bookId, chapterNum, opts = {}) {
   const xrefMap = {};
   const wordMarkMap = {};
   const chainCountMap = {};
-  const [maps, sharedNotes, savedChains, pack] = await Promise.all([
+  const [maps, sharedNotes, savedChains, pack, allNotes] = await Promise.all([
     storage.getChapterVerseMaps(keys),
     storage.getAllSharedNotes().catch(() => []),
     storage.getAllChains().catch(() => []),
-    storage.getTskPack().catch(() => null)
+    storage.getTskPack().catch(() => null),
+    storage.getAllNotes().catch(() => [])
   ]);
   Object.assign(highlightMap, maps.highlightMap || {});
   Object.assign(noteMap, maps.noteMap || {});
@@ -2784,6 +3518,25 @@ async function renderChapter(bookId, chapterNum, opts = {}) {
   }
   const enableTap = true;
 
+  const bracketByVerse = new Map();
+  const addBracket = (rangeStr) => {
+    const span = parseNoteRange(rangeStr, chapterNum);
+    if (!span) return;
+    for (let v = span.start; v <= span.end; v++) {
+      if (!bracketByVerse.has(v)) bracketByVerse.set(v, { start: span.start, end: span.end });
+    }
+  };
+  for (const n of (allNotes || [])) {
+    if (n && n.range) {
+      const p = bible.parseKey(n.key);
+      if (p.bookId === bookId && p.chapter === chapterNum) addBracket(n.range);
+    }
+  }
+  for (const n of (sharedNotes || [])) {
+    if (n && n.range) addBracket(n.range);
+  }
+
+  const verseOptionsHtml = ch.verses.map(v => '<option value="' + v.number + '">' + v.number + '</option>').join('');
   for (const v of ch.verses) {
     const key = bible.verseKey(bookId, chapterNum, v.number);
     const raw = highlightMap[key];
@@ -2799,9 +3552,7 @@ async function renderChapter(bookId, chapterNum, opts = {}) {
     verseEl.dataset.key = key;
     verseEl.id = `v-${key.replace(/\./g, '-')}`;
 
-    if (colors.length) {
-      verseEl.classList.add('has-' + colors[0]);
-    }
+    const br = bracketByVerse.get(v.number);
 
     const chips = colors.map(c => {
       const meta = analyze.getColorMeta(c);
@@ -2834,7 +3585,14 @@ async function renderChapter(bookId, chapterNum, opts = {}) {
         <span class="verse-dots">${dots}</span>
         <button type="button" class="verse-tools-toggle" data-act="tools" data-key="${key}">${toolsOpen ? 'Hide tools' : 'Tools'}</button>
       </div>
+      ${(verseNotesReturn && verseNotesReturn.focusKey === key) ? `<button type="button" class="notes-back-verse" data-act="notes-back" data-key="${key}">Back to notes · ${escapeHtml(verseNotesReturn.label || 'verse notes')}</button>` : ''}
       <div class="verse-actions${toolsOpen ? '' : ' is-collapsed'}">
+        <div class="verse-nav-row">
+          <input type="text" class="chapter-search" placeholder="Search in this chapter" aria-label="Search in this chapter">
+          <button type="button" class="search-clear" title="Clear search">Clear</button>
+          <button type="button" class="search-go" title="Search">Search</button>
+          <select class="nav-verse-select" aria-label="Select verse">${verseOptionsHtml}</select>
+        </div>
         <button type="button" data-act="analyze" data-key="${key}">Analyze</button>
         <button type="button" data-act="anchor" data-key="${key}">Set Anchor</button>
         <button type="button" data-act="color" data-key="${key}">Color</button>
@@ -2843,13 +3601,55 @@ async function renderChapter(bookId, chapterNum, opts = {}) {
         <button type="button" data-act="chains" data-key="${key}" class="${chainCls.trim()}">Chains${chainCountMap[key] ? ' ' + chainCountMap[key] : ''}</button>
         <button type="button" data-act="tkn" data-key="${key}">Then-Now</button>
         <button type="button" data-act="places" data-key="${key}">Places</button>
+        <button type="button" data-act="show-map" data-key="${key}">Open map</button>
+        <button type="button" data-act="chapter-notes" data-key="${key}">Chapter notes</button>
+        <button type="button" data-act="chapter-summary" data-key="${key}">Chapter study</button>
       </div>
     `;
-    main.appendChild(verseEl);
+    const rangeInfo = bracketByVerse.get(v.number);
+    if (rangeInfo && v.number === rangeInfo.start) {
+      const group = document.createElement('div');
+      group.className = 'note-range-group';
+      group.title = 'Note range ' + formatNoteRange(chapterNum, rangeInfo);
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('class', 'note-brace-svg');
+      svg.setAttribute('viewBox', '0 0 20 100');
+      svg.setAttribute('preserveAspectRatio', 'none');
+      svg.setAttribute('aria-hidden', 'true');
+      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      path.setAttribute('d', 'M16 2 C10 2 10 10 10 18 L10 42 C10 48 4 50 4 50 C4 50 10 52 10 58 L10 82 C10 90 10 98 16 98');
+      path.setAttribute('fill', 'none');
+      path.setAttribute('stroke', '#ffffff');
+      path.setAttribute('stroke-width', '2.2');
+      path.setAttribute('stroke-linecap', 'round');
+      path.setAttribute('vector-effect', 'non-scaling-stroke');
+      svg.appendChild(path);
+      group.appendChild(svg);
+      const inner = document.createElement('div');
+      inner.className = 'note-range-verses';
+      group.appendChild(inner);
+      group._inner = inner;
+      group._end = rangeInfo.end;
+      main.appendChild(group);
+      main._openRange = group;
+    }
+    if (main._openRange && v.number <= main._openRange._end) {
+      main._openRange._inner.appendChild(verseEl);
+      if (v.number === main._openRange._end) main._openRange = null;
+    } else {
+      main.appendChild(verseEl);
+    }
   }
 
   mountSuggestBar(main);
   mountColorTray(main);
+
+
+  // Structure button — shows literary outline for this chapter if present
+  const structBtn = document.getElementById('btn-chapter-structure');
+  if (structBtn) {
+    structBtn.onclick = () => openChapterStructure(book, chapterNum);
+  }
 
   // Wire "Load Cross-References for this book" — clear permanent states only
   const loadBtn = document.getElementById('btn-load-book-xrefs');
@@ -2978,6 +3778,10 @@ async function renderChapter(bookId, chapterNum, opts = {}) {
       captureSelectionFromVerse(key);
     }
 
+    if (act === 'notes-back') {
+      returnToVerseNotes();
+      return;
+    }
     if (act === 'tools') {
       const row = btn.closest('.verse');
       const box = row && row.querySelector('.verse-actions');
@@ -2996,6 +3800,9 @@ async function renderChapter(bookId, chapterNum, opts = {}) {
     else if (act === 'chains') openVerseChains(key);
     else if (act === 'tkn') openThenKindNow(key);
     else if (act === 'places') { reopenResearchPlaces = true; openResearch(); }
+    else if (act === 'show-map') restoreActiveMap();
+    else if (act === 'chapter-notes') openChapterNotesFromVerse(key);
+    else if (act === 'chapter-summary') openChapterStudyFromVerse(key);
   };
 
   installSelectionWatchers(main);
@@ -4562,7 +5369,148 @@ function mountNoteImages(root, imageIds) {
   return { getIds: () => ids.slice() };
 }
 
-async function openNote(key) {
+
+function extractLeadingRange(text, chapter) {
+  const head = String(text || '').trim().slice(0, 160);
+  if (!head) return null;
+
+  // Book or chapter:verse at the start (optional book name)
+  let m = head.match(/^(?:[1-3]?\s*[A-Za-z][A-Za-z\s]*\s+)?(\d+)\s*:\s*(\d+)(?:\s*-\s*(\d+))?/);
+  if (m) {
+    const ch = +m[1];
+    const a = +m[2];
+    const b = m[3] ? +m[3] : a;
+    if (ch === chapter && a >= 1 && b >= a && b - a < 80) return { start: a, end: b };
+  }
+
+  // v1-2 / v.1 / verses 1-3 / vv.1-2
+  m = head.match(/^(?:v(?:v|erses?)?\.?\s*)(\d+)(?:\s*-\s*(\d+))?/i);
+  if (m) {
+    const a = +m[1];
+    const b = m[2] ? +m[2] : a;
+    if (a >= 1 && b >= a && b - a < 80) return { start: a, end: b };
+  }
+
+  // bare 1-2 or 1 at the very start
+  m = head.match(/^(\d+)(?:\s*-\s*(\d+))?(?:\s|$|[,.:;])/);
+  if (m) {
+    const a = +m[1];
+    const b = m[2] ? +m[2] : a;
+    if (a >= 1 && b >= a && b - a < 50) return { start: a, end: b };
+  }
+  return null;
+}
+
+async function migrateExistingNoteRanges() {
+  const FLAG = 'kjv-note-range-migrated-v1';
+  try {
+    if (localStorage.getItem(FLAG) === 'yes') return;
+  } catch (_) { return; }
+
+  let filled = 0;
+  let blank = 0;
+  let skipped = 0;
+
+  const notes = await storage.getAllNotes().catch(() => []);
+  for (const n of (notes || [])) {
+    if (!n || !n.key) continue;
+    if (n.range) continue;
+    const p = bible.parseKey(n.key);
+    if (!p || !p.chapter) { blank++; continue; }
+    const span = extractLeadingRange(n.text || '', p.chapter);
+    if (!span) { blank++; continue; }
+    const conflict = await findRangeConflict(p.bookId, p.chapter, span, { privateKey: n.key });
+    if (conflict) { skipped++; continue; }
+    const rangeNorm = formatNoteRange(p.chapter, span);
+    await storage.setNote(n.key, n.text || '', n.imageIds || [], rangeNorm);
+    filled++;
+  }
+
+  const shared = await storage.getAllSharedNotes().catch(() => []);
+  for (const n of (shared || [])) {
+    if (!n || n.range) continue;
+    const firstKey = (n.verseKeys || n.keys || [])[0];
+    if (!firstKey) { blank++; continue; }
+    const p = bible.parseKey(firstKey);
+    if (!p || !p.chapter) { blank++; continue; }
+    const span = extractLeadingRange(n.text || n.body || n.note || '', p.chapter);
+    if (!span) { blank++; continue; }
+    const conflict = await findRangeConflict(p.bookId, p.chapter, span, { sharedId: n.id });
+    if (conflict) { skipped++; continue; }
+    n.range = formatNoteRange(p.chapter, span);
+    await storage.saveSharedNote(n);
+    filled++;
+  }
+
+  try { localStorage.setItem(FLAG, 'yes'); } catch (_) {}
+  if (filled || blank || skipped) {
+    const parts = [];
+    parts.push('Ranges filled from ' + filled + ' note' + (filled === 1 ? '' : 's'));
+    parts.push(blank + ' left blank');
+    if (skipped) parts.push(skipped + ' skipped (overlap)');
+    showAppStatus(parts.join('; ') + '.', 'ok');
+  }
+  if (filled && currentBookId && currentChapter) {
+    try { await renderChapter(currentBookId, currentChapter, { preserveScroll: true }); } catch (_) {}
+  }
+}
+
+function parseNoteRange(raw, chapter) {
+  const t = String(raw || '').trim().replace(/[–—]/g, '-');
+  if (!t) return null;
+  let m = t.match(/^(?:(\d+)\s*:\s*)?(\d+)\s*-\s*(\d+)$/);
+  if (m) {
+    const ch = m[1] ? +m[1] : chapter;
+    if (ch !== chapter) return null;
+    const a = +m[2], b = +m[3];
+    if (a < 1 || b < a) return null;
+    return { start: a, end: b };
+  }
+  m = t.match(/^(?:(\d+)\s*:\s*)?(\d+)$/);
+  if (m) {
+    const ch = m[1] ? +m[1] : chapter;
+    if (ch !== chapter) return null;
+    const v = +m[2];
+    if (v < 1) return null;
+    return { start: v, end: v };
+  }
+  return null;
+}
+
+function formatNoteRange(chapter, span) {
+  if (!span) return '';
+  if (span.start === span.end) return chapter + ':' + span.start;
+  return chapter + ':' + span.start + '-' + span.end;
+}
+
+async function findRangeConflict(bookId, chapter, span, exclude) {
+  const notes = await storage.getAllNotes().catch(() => []);
+  const shared = await storage.getAllSharedNotes().catch(() => []);
+  const check = (rangeStr, label, isSelf) => {
+    if (isSelf || !rangeStr) return null;
+    const other = parseNoteRange(rangeStr, chapter);
+    if (!other) return null;
+    if (span.start <= other.end && other.start <= span.end) return { label };
+    return null;
+  };
+  for (const n of notes) {
+    if (!n || !n.key || !n.range) continue;
+    const p = bible.parseKey(n.key);
+    if (p.bookId !== bookId || p.chapter !== chapter) continue;
+    const isSelf = exclude && exclude.privateKey && n.key === exclude.privateKey;
+    const hit = check(n.range, (n.range), isSelf);
+    if (hit) return hit;
+  }
+  for (const n of shared) {
+    if (!n || !n.range) continue;
+    const isSelf = exclude && exclude.sharedId && n.id === exclude.sharedId;
+    const hit = check(n.range, n.range, isSelf);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+async function openNote(key, place) {
   const { bookId, chapter, verse } = bible.parseKey(key);
   const refLabel = `${bookId.toUpperCase()} ${chapter}:${verse}`;
 
@@ -4575,6 +5523,7 @@ async function openNote(key) {
   let workingImageIds = shared
     ? (Array.isArray(shared.imageIds) ? shared.imageIds.slice() : [])
     : (privateRec && Array.isArray(privateRec.imageIds) ? privateRec.imageIds.slice() : []);
+  const initialRange = shared ? (shared.range || '') : (privateRec && privateRec.range ? privateRec.range : '');
 
   function linkedListHtml(note) {
     if (!note || !note.verseKeys || !note.verseKeys.length) return '<p style="color:var(--text-dim);font-size:0.9em">No other verses linked.</p>';
@@ -4601,7 +5550,11 @@ async function openNote(key) {
           ? 'Shared note — edits apply to all linked verses.'
           : 'Private note for this verse only. Link more verses to share one note.'}
       </p>
-      <textarea class="note-input" id="note-text" placeholder="Your notes stay on this device only…">${escapeHtml(text)}</textarea>
+      ${activeMapSession ? '<button type="button" id="note-show-map" style="width:100%;margin:0 0 0.4rem;min-height:44px">Show map</button>' : ''}
+      <button type="button" id="note-chapter-summary" class="hop-gold" style="width:100%;margin:0 0 0.7rem;min-height:52px;background:#f4c430;color:#111;font-weight:800">Chapter summary</button>
+      <label style="display:block;margin:0 0 0.25rem;font-size:0.9em;color:var(--text-dim)">Range (optional — blank while researching)</label>
+      <input type="text" id="note-range" class="search-box" placeholder="17:1 or 17:1-2" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" value="${escapeHtml(initialRange)}" style="width:100%;margin-bottom:0.6rem">
+      <textarea class="note-input" id="note-text" placeholder="Your notes stay on this device only…" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">${escapeHtml(text)}</textarea>
       ${noteImagesMarkup()}
 
       <div style="margin-top:0.9rem;padding-top:0.7rem;border-top:1px solid var(--border)">
@@ -4625,7 +5578,83 @@ async function openNote(key) {
   `);
 
   const noteImgs = mountNoteImages(overlay, workingImageIds);
+  const noteBox = $('#note-text', overlay);
+  if (noteBox) {
+    noteBox.addEventListener('keydown', (e) => e.stopPropagation());
+    noteBox.addEventListener('keyup', (e) => e.stopPropagation());
+    noteBox.addEventListener('input', (e) => {
+      e.stopPropagation();
+      growSummaryBox(noteBox);
+    });
+    growSummaryBox(noteBox);
+    attachChapterStudyKeyboardFix(noteBox);
+  }
   const close = () => closeOverlay(overlay);
+  const chapterTitle = chapterTitleFromKey(key);
+  const noteMapBtn = $('#note-show-map', overlay);
+  if (noteMapBtn) noteMapBtn.onclick = () => restoreActiveMap();
+  const summaryBtn = $('#note-chapter-summary', overlay);
+  if (summaryBtn) {
+    const hopHere = summaryHop && chapterTitle && String(summaryHop.title || '').toLowerCase() === chapterTitle.toLowerCase() && summaryHop.summaryPlace;
+    summaryBtn.textContent = hopHere
+      ? ('Back to chapter summary · ' + chapterTitle)
+      : ('Chapter summary · ' + (chapterTitle || 'this chapter'));
+    summaryBtn.onclick = () => openSummaryFromVerseNote();
+  }
+  async function saveOpenNote() {
+    const body = $('#note-text', overlay).value || '';
+    const imgs = noteImgs.getIds();
+    const rangeRaw = ($('#note-range', overlay).value || '').trim();
+    let rangeNorm = '';
+    let span = null;
+    if (rangeRaw) {
+      span = parseNoteRange(rangeRaw, chapter);
+      if (!span) {
+        alert('Could not read that range. Use 17:1 or 17:1-2 (or just 1-2).');
+        return false;
+      }
+      const conflict = await findRangeConflict(bookId, chapter, span, { privateKey: shared ? null : key, sharedId: shared ? shared.id : null });
+      if (conflict) {
+        alert('Overlaps note on ' + conflict.label + '. Change the Range, clear it, or adjust the other note first. Your text is still here.');
+        return false;
+      }
+      rangeNorm = formatNoteRange(chapter, span);
+    }
+    if (shared) {
+      shared.text = body;
+      shared.imageIds = imgs;
+      shared.range = rangeNorm;
+      if (!shared.verseKeys.includes(key)) shared.verseKeys.push(key);
+      await storage.saveSharedNote(shared);
+      await storage.setNote(key, '', []);
+    } else {
+      await storage.setNote(key, body, imgs, rangeNorm);
+    }
+    await paintVerseNoteState(key);
+    return true;
+  }
+  async function openSummaryFromVerseNote() {
+    if (!chapterTitle) {
+      showAppStatus('This verse has no chapter.', 'fail');
+      return;
+    }
+    const versePlace = captureVerseNotePlace(overlay, key);
+    let ok = false;
+    try { ok = await saveOpenNote(); }
+    catch (_) { alert('Could not save the note.'); return; }
+    if (!ok) return;
+    const same = summaryHop && String(summaryHop.title || '').toLowerCase() === chapterTitle.toLowerCase();
+    summaryHop = {
+      title: chapterTitle,
+      from: 'verse',
+      versePlace,
+      notesPlace: same ? summaryHop.notesPlace : null,
+      summaryPlace: same ? summaryHop.summaryPlace : null,
+      summaryId: same ? summaryHop.summaryId : null
+    };
+    closeOverlay(overlay);
+    await openChapterSummaryAt(chapterTitle, summaryHop.summaryPlace);
+  }
   $('#note-print-chapter', overlay).onclick = () => runPrint(pageChapterNotes());
   $('#note-copy-chapter', overlay).onclick = () => runCopy(pageChapterNotes());
   $('.close', overlay).onclick = close;
@@ -4713,18 +5742,10 @@ async function openNote(key) {
   };
 
   $('#save-note', overlay).onclick = async () => {
-    const body = $('#note-text', overlay).value || '';
-    const imgs = noteImgs.getIds();
-    if (shared) {
-      shared.text = body;
-      shared.imageIds = imgs;
-      if (!shared.verseKeys.includes(key)) shared.verseKeys.push(key);
-      await storage.saveSharedNote(shared);
-      // keep private empty when shared
-      await storage.setNote(key, '', []);
-    } else {
-      await storage.setNote(key, body, imgs);
-    }
+    let ok = false;
+    try { ok = await saveOpenNote(); }
+    catch (_) { alert('Could not save the note.'); return; }
+    if (!ok) return;
     closeOverlay(overlay);
     if (currentBookId) await renderChapter(currentBookId, currentChapter, { scrollToKey: key });
   };
@@ -4759,7 +5780,18 @@ async function openNote(key) {
     };
   }
 
-  setTimeout(() => $('#note-text', overlay).focus(), 100);
+  function landVerseNote() {
+    if (place && place.key === key) restoreVerseNotePlace(overlay, place);
+    else {
+      const box = $('#note-text', overlay);
+      if (box) box.focus();
+    }
+  }
+  setTimeout(landVerseNote, 60);
+  if (place && place.key === key) {
+    setTimeout(landVerseNote, 180);
+    setTimeout(landVerseNote, 320);
+  }
 }
 
 
@@ -5083,6 +6115,7 @@ function openSearch() {
   $('.search-close', overlay).onclick = () => {
     searchSession.query = ($('#search-input', overlay).value || '').trim();
     persistSearchSession();
+    updateLeftPills();
     closeOverlay(overlay);
   };
 
@@ -5354,6 +6387,110 @@ function openSearch() {
 
 
 // ---------- Verse notes list + filter ----------
+
+function notesReadingPlain(blocks) {
+  return (blocks || []).map((b) => {
+    const heading = String(b && b.heading || 'Note').trim() || 'Note';
+    const body = String(b && b.body || '').replace(/\s+$/g, '');
+    return body ? (heading + ' ' + body) : heading;
+  }).join('\n\n').trim() + '\n';
+}
+
+function attrEsc(str) {
+  return String(str == null ? '' : str).replace(/&/g, '&').replace(/"/g, '"').replace(/</g, '<');
+}
+
+function notesReadingHtml(blocks) {
+  if (!blocks || !blocks.length) return '<p style="color:var(--text-dim)">No notes to read.</p>';
+  return blocks.map((b) => {
+    const heading = String(b && b.heading || 'Note').trim() || 'Note';
+    const body = String(b && b.body || '').replace(/\s+$/g, '');
+    const focus = b && b.focusId ? ` data-focus="${attrEsc(b.focusId)}"` : '';
+    const extra = b && b.extra ? b.extra : '';
+    return `<article class="note-read"${focus}><h3>${escapeHtml(heading)}</h3><p>${escapeHtml(body)}</p>${extra}</article>`;
+  }).join('');
+}
+
+function scrollPanelToFocus(overlay, focusId, focusKey) {
+  if (!overlay) return null;
+  const panel = overlay.querySelector('.panel');
+  if (!panel) return null;
+  let art = null;
+  if (focusId) {
+    const want = String(focusId);
+    art = Array.from(panel.querySelectorAll('[data-focus]')).find((el) => el.getAttribute('data-focus') === want);
+  }
+  if (!art && focusKey) {
+    const keyBtn = Array.from(panel.querySelectorAll('[data-key]')).find((el) => el.getAttribute('data-key') === String(focusKey));
+    art = keyBtn && (keyBtn.closest('.note-read') || keyBtn.closest('.note-list-row'));
+  }
+  if (!art) return null;
+  panel.querySelectorAll('.note-return-here').forEach((el) => el.classList.remove('note-return-here'));
+  art.classList.add('note-return-here');
+  const panelRect = panel.getBoundingClientRect();
+  const artRect = art.getBoundingClientRect();
+  panel.scrollTop += artRect.top - panelRect.top - 12;
+  return art;
+}
+
+let verseNotesReturn = null;
+
+function updateNotesReturnBar() {
+  const bar = document.getElementById('notes-return-bar');
+  if (!bar) return;
+  const btn = document.getElementById('notes-return-btn');
+  if (!verseNotesReturn) {
+    bar.hidden = true;
+    document.body.classList.remove('notes-return-open');
+    return;
+  }
+  bar.hidden = false;
+  document.body.classList.add('notes-return-open');
+  if (btn) btn.textContent = 'Back to notes · ' + (verseNotesReturn.label || 'verse notes');
+  try { window.scrollTo(0, 0); } catch (_) {}
+  if (typeof showChrome === 'function') showChrome();
+}
+
+function dismissVerseNotesReturn() {
+  verseNotesReturn = null;
+  updateNotesReturnBar();
+}
+
+async function returnToVerseNotes() {
+  const place = verseNotesReturn;
+  if (!place) return;
+  await openNotesList(place);
+  showAppStatus(place.label ? ('Back at ' + place.label) : 'Back at your notes.', 'ok');
+}
+
+function summaryNoteBody(note) {
+  if (!note) return '';
+  const kind = note.kind === 'book' ? 'book' : 'chapter';
+  const title = String(note.title || '').trim() || 'Untitled summary';
+  const ref = note.ref ? String(note.ref) : summaryRefFromTitle(title, kind);
+  let body = '';
+  if (Array.isArray(note.answers)) {
+    const answers = kind === 'book' ? bookAnswersFromNote(note) : summaryAnswersFromNote(note, kind);
+    const joined = joinSummaryText(summaryQuestionLines(kind, ref), answers);
+    const legacy = String(note.legacyText || '').replace(/\s+$/g, '');
+    body = legacy ? (legacy + '\n\n' + joined) : joined;
+  } else {
+    body = String(note.text || '').replace(/\s+$/g, '');
+  }
+  if (kind === 'book' && note.keyChapter) {
+    const key = 'Key chapter: ' + ref + ' ' + note.keyChapter;
+    body = body ? (key + '\n\n' + body) : key;
+  }
+  return body;
+}
+
+function summaryNoteBlocks(notes) {
+  return (notes || []).map((n) => ({
+    heading: String(n && n.title || 'Untitled summary').trim() || 'Untitled summary',
+    body: summaryNoteBody(n)
+  }));
+}
+
 function formatNoteRefLabel(key) {
   const parsed = bible.parseKey(key);
   if (!parsed || !parsed.bookId) return key || '';
@@ -5409,6 +6546,113 @@ function summaryBookMatch(title) {
   return best;
 }
 
+/** Parse a free-text title for a leading book + chapter.
+ *  Returns { bookId, chapter, name } or null.
+ *  Handles full canonical names and common abbreviations / singular forms.
+ */
+function parseChapterFromTitle(title) {
+  const raw = String(title || '').trim();
+  if (!raw) return null;
+
+  // 1. Full canonical name
+  const m = summaryBookMatch(raw);
+  if (m && m.meta) {
+    const rest = raw.slice(m.nameLen).trim();
+    const chm = /^(\d+)/.exec(rest);
+    if (chm) {
+      const ch = Number(chm[1]);
+      if (ch > 0) return { bookId: m.meta.id, chapter: ch, name: m.meta.name };
+    }
+  }
+
+  // 2. Common abbreviations and singular forms (longest first)
+  const aliasList = [
+    ['song of solomon', 'sng'], ['song of songs', 'sng'], ['song', 'sng'],
+    ['1 samuel', '1sa'], ['1 sam', '1sa'], ['1sa', '1sa'],
+    ['2 samuel', '2sa'], ['2 sam', '2sa'], ['2sa', '2sa'],
+    ['1 kings', '1ki'], ['1 kgs', '1ki'], ['1ki', '1ki'],
+    ['2 kings', '2ki'], ['2 kgs', '2ki'], ['2ki', '2ki'],
+    ['1 chronicles', '1ch'], ['1 chr', '1ch'], ['1ch', '1ch'],
+    ['2 chronicles', '2ch'], ['2 chr', '2ch'], ['2ch', '2ch'],
+    ['1 corinthians', '1co'], ['1 cor', '1co'], ['1co', '1co'],
+    ['2 corinthians', '2co'], ['2 cor', '2co'], ['2co', '2co'],
+    ['1 thessalonians', '1th'], ['1 thess', '1th'], ['1th', '1th'],
+    ['2 thessalonians', '2th'], ['2 thess', '2th'], ['2th', '2th'],
+    ['1 timothy', '1ti'], ['1 tim', '1ti'], ['1ti', '1ti'],
+    ['2 timothy', '2ti'], ['2 tim', '2ti'], ['2ti', '2ti'],
+    ['1 peter', '1pe'], ['1 pet', '1pe'], ['1pe', '1pe'],
+    ['2 peter', '2pe'], ['2 pet', '2pe'], ['2pe', '2pe'],
+    ['1 john', '1jn'], ['1 jn', '1jn'], ['1jn', '1jn'],
+    ['2 john', '2jn'], ['2 jn', '2jn'], ['2jn', '2jn'],
+    ['3 john', '3jn'], ['3 jn', '3jn'], ['3jn', '3jn'],
+    ['psalms', 'psa'], ['psalm', 'psa'], ['ps', 'psa'], ['psa', 'psa'],
+    ['genesis', 'gen'], ['gen', 'gen'],
+    ['exodus', 'exo'], ['exo', 'exo'],
+    ['leviticus', 'lev'], ['lev', 'lev'],
+    ['numbers', 'num'], ['num', 'num'],
+    ['deuteronomy', 'deu'], ['deut', 'deu'],
+    ['joshua', 'jos'], ['josh', 'jos'],
+    ['judges', 'jdg'], ['judg', 'jdg'],
+    ['ruth', 'rut'],
+    ['ezra', 'ezr'],
+    ['nehemiah', 'neh'],
+    ['esther', 'est'],
+    ['job', 'job'],
+    ['proverbs', 'pro'], ['prov', 'pro'],
+    ['ecclesiastes', 'ecc'], ['eccl', 'ecc'],
+    ['isaiah', 'isa'],
+    ['jeremiah', 'jer'],
+    ['lamentations', 'lam'],
+    ['ezekiel', 'eze'], ['ezek', 'eze'],
+    ['daniel', 'dan'],
+    ['hosea', 'hos'],
+    ['joel', 'joe'],
+    ['amos', 'amo'],
+    ['obadiah', 'oba'],
+    ['jonah', 'jon'],
+    ['micah', 'mic'],
+    ['nahum', 'nah'],
+    ['habakkuk', 'hab'],
+    ['zephaniah', 'zep'],
+    ['haggai', 'hag'],
+    ['zechariah', 'zec'], ['zech', 'zec'],
+    ['malachi', 'mal'],
+    ['matthew', 'mat'], ['matt', 'mat'],
+    ['mark', 'mrk'],
+    ['luke', 'luk'],
+    ['john', 'jhn'], ['jn', 'jhn'],
+    ['acts', 'act'],
+    ['romans', 'rom'],
+    ['galatians', 'gal'],
+    ['ephesians', 'eph'],
+    ['philippians', 'php'], ['phil', 'php'],
+    ['colossians', 'col'],
+    ['titus', 'tit'],
+    ['philemon', 'phm'],
+    ['hebrews', 'heb'],
+    ['james', 'jas'],
+    ['jude', 'jud'],
+    ['revelation', 'rev'], ['rev', 'rev']
+  ];
+  // longest alias first
+  aliasList.sort((a, b) => b[0].length - a[0].length);
+  const lower = raw.toLowerCase();
+  for (const [alias, bookId] of aliasList) {
+    if (lower === alias || lower.startsWith(alias + ' ') || lower.startsWith(alias + ':')) {
+      const rest = raw.slice(alias.length).trim();
+      const chm = /^(\d+)/.exec(rest);
+      if (chm) {
+        const ch = Number(chm[1]);
+        if (ch > 0) {
+          const meta = bible.CANONICAL_BOOKS.find(b => b.id === bookId);
+          if (meta) return { bookId, chapter: ch, name: meta.name };
+        }
+      }
+    }
+  }
+  return null;
+}
+
 function compareSummaryNotes(a, b) {
   const ta = String(a && a.title || '').trim();
   const tb = String(b && b.title || '').trim();
@@ -5428,7 +6672,60 @@ function compareSummaryNotes(a, b) {
   return naturalCompare(ta, tb);
 }
 
-async function openNotesList() {
+
+/** Chapter label for a verse key, e.g. "1 Samuel 12". */
+function chapterLabelFromKey(key) {
+  const parsed = bible.parseKey(key) || {};
+  const meta = bible.CANONICAL_BOOKS.find(b => b.id === parsed.bookId);
+  const name = meta ? meta.name : (parsed.bookId || '');
+  return name && parsed.chapter ? (name + ' ' + parsed.chapter) : '';
+}
+
+/** From a verse: open verse-notes list for this chapter only, with return to this verse. */
+async function openChapterNotesFromVerse(key) {
+  if (!key) return;
+  const chapter = chapterLabelFromKey(key);
+  await openNotesList({
+    filter: chapter,
+    chapterOnly: true,
+    fromKey: key,
+    fromLabel: formatNoteRefLabel(key)
+  });
+}
+
+/** From a verse: open this chapter's summary, with hop back to the verse. */
+async function openChapterSummaryFromVerse(key) {
+  if (!key) return;
+  const title = chapterLabelFromKey(key) || chapterSummaryTitle();
+  if (!title) {
+    showAppStatus('Open a chapter first.', 'fail');
+    return;
+  }
+  let list = [];
+  try { list = await storage.getAllSummaryNotes(); } catch (_) { list = []; }
+  const found = earliestSummaryNote(list, title);
+  summaryHop = {
+    title,
+    from: 'verse',
+    versePlace: { key, label: formatNoteRefLabel(key) },
+    notesPlace: null,
+    summaryPlace: null,
+    listReturn: null,
+    summaryId: found && found.id
+  };
+  openSummaryNoteEditor(found || { kind: 'chapter', title, text: '' });
+}
+
+async function openNotesList(resume) {
+  // resume may be a prior place object, or options: { filter, chapterOnly, fromKey, fromLabel, reading, focusId, scrollTop }
+  const opts = resume && typeof resume === 'object' ? resume : {};
+  const fromKey = opts.fromKey || '';
+  const fromLabel = opts.fromLabel || (fromKey ? formatNoteRefLabel(fromKey) : '');
+  const chapterOnly = !!opts.chapterOnly;
+  const initialFilter = (opts.filter != null) ? String(opts.filter) : '';
+
+  verseNotesReturn = null;
+  updateNotesReturnBar();
   let privateNotes = [];
   let sharedNotes = [];
   try { privateNotes = await storage.getAllNotes(); } catch (_) { privateNotes = []; }
@@ -5449,6 +6746,7 @@ async function openNotesList() {
       openKey: keys[0] || '',
       keys,
       labels: keys.map(formatNoteRefLabel),
+      range: String(n.range || ''),
       text
     });
   });
@@ -5461,27 +6759,51 @@ async function openNotesList() {
       openKey: n.key,
       keys: [n.key],
       labels: [formatNoteRefLabel(n.key)],
+      range: String(n.range || ''),
       text
     });
   });
   items.sort((a, b) => noteCanonRank(a.openKey) - noteCanonRank(b.openKey));
 
+  const listTitle = chapterOnly && (initialFilter || fromKey)
+    ? ('Chapter notes · ' + (initialFilter || chapterLabelFromKey(fromKey) || 'this chapter'))
+    : 'Verse notes';
+  const hintExtra = chapterOnly
+    ? 'Showing this chapter only. Clear the filter to see all notes. Tap a row to open that verse and edit its note.'
+    : 'Tap a row to open that verse and its note. Filter matches the note text and the reference.';
+
   const overlay = showOverlay(`
     <div class="panel trail-panel">
       <div class="search-header-top">
-        <h2 class="search-title" style="margin:0">Verse notes</h2>
+        <h2 class="search-title" style="margin:0">${escapeHtml(listTitle)}</h2>
         <button type="button" class="close search-close" aria-label="Close">×</button>
       </div>
+      ${fromKey ? `<button type="button" id="notes-back-verse" class="hop-gold" style="width:100%;margin:0.45rem 0 0.35rem;min-height:52px;background:#f4c430;color:#111;font-weight:800">Back to verse · ${escapeHtml(fromLabel || formatNoteRefLabel(fromKey))}</button>` : ''}
       <input id="note-filter" class="search-box" type="search" placeholder="Filter notes" autocomplete="off" style="margin:0.5rem 0 0.4rem">
-      <p style="color:var(--text-dim);font-size:0.92em;margin:0.2rem 0 0.7rem">
-        Tap a row to open that verse and its note. Filter matches the note text and the reference.
+      <p id="notes-hint" style="color:var(--text-dim);font-size:0.92em;margin:0.2rem 0 0.55rem">
+        ${hintExtra}
+        Read, Copy, and Print use the notes on screen, in verse order, with a blank line between notes.
+        Open a verse, then Back to notes returns to this same place.
       </p>
+      <button type="button" id="notes-read" style="width:100%;min-height:52px">Read these notes</button>
+      <button type="button" id="notes-print" style="width:100%;margin-top:0.45rem;min-height:52px">Print these notes</button>
+      <button type="button" id="notes-copy" style="width:100%;margin-top:0.45rem;min-height:52px">Copy these notes</button>
+      <button type="button" id="notes-summary" class="hop-gold" style="width:100%;margin:0.45rem 0 0.7rem;min-height:52px;background:#f4c430;color:#111;font-weight:800">Chapter summary</button>
       <div id="notes-list"></div>
     </div>
   `);
   $('.search-close', overlay).onclick = () => closeOverlay(overlay);
+  const backVerseBtn = $('#notes-back-verse', overlay);
+  if (backVerseBtn && fromKey) {
+    backVerseBtn.onclick = async () => {
+      closeOverlay(overlay);
+      await jumpToRef(fromKey);
+    };
+  }
+  const summaryBtn = $('#notes-summary', overlay);
   const el = $('#notes-list', overlay);
   const filterBox = $('#note-filter', overlay);
+  if (filterBox && initialFilter) filterBox.value = initialFilter;
 
   function snippet(text) {
     const one = String(text || '').replace(/\s+/g, ' ').trim();
@@ -5495,13 +6817,33 @@ async function openNotesList() {
     return hay.includes(q);
   }
 
+  async function leaveForVerse(key, focusId, stayReading) {
+    if (!key) return;
+    const panel = overlay.querySelector('.panel');
+    verseNotesReturn = {
+      filter: (filterBox && filterBox.value) || '',
+      reading: !!stayReading,
+      focusId: focusId || '',
+      focusKey: key,
+      label: formatNoteRefLabel(key),
+      scrollTop: panel ? panel.scrollTop || 0 : 0,
+      fromKey: fromKey || '',
+      fromLabel: fromLabel || '',
+      chapterOnly: chapterOnly
+    };
+    updateNotesReturnBar();
+    closeOverlay(overlay);
+    await jumpToRef(key);
+  }
+
   async function openHit(item) {
     const key = item.openKey;
-    closeOverlay(overlay);
     if (!key) return;
-    await jumpToRef(key);
+    await leaveForVerse(key, item.id, reading);
     setTimeout(() => openNote(key), 120);
   }
+
+  let reading = false;
 
   function renderList() {
     const q = ((filterBox && filterBox.value) || '').trim().toLowerCase();
@@ -5516,8 +6858,50 @@ async function openNotesList() {
       if (clr) clr.onclick = () => { filterBox.value = ''; renderList(); };
       return;
     }
+    if (reading) {
+      el.innerHTML = notesReadingHtml(shown.map((it) => {
+        const keys = (it.keys && it.keys.length) ? it.keys : (it.openKey ? [it.openKey] : []);
+        const editKey = it.openKey || (keys[0] || '');
+        const extra = (editKey
+          ? `<button type="button" class="note-edit-here" data-key="${attrEsc(editKey)}" data-focus="${attrEsc(it.id)}">Edit this note</button>`
+          : '') + keys.map((k) => `<button type="button" class="note-open-verse" data-key="${attrEsc(k)}" data-focus="${attrEsc(it.id)}">Open ${escapeHtml(formatNoteRefLabel(k))}</button>`).join('');
+        return {
+          heading: (it.labels && it.labels.length) ? it.labels.join(', ') : 'Note',
+          body: String(it.text || '').replace(/\s+$/g, ''),
+          focusId: it.id,
+          extra
+        };
+      }));
+      $$('.note-edit-here', overlay).forEach((btn) => {
+        btn.onclick = async () => {
+          const k = btn.getAttribute('data-key');
+          if (!k) return;
+          // Stay in notes context: after save/cancel, return to this list place
+          const panel = overlay.querySelector('.panel');
+          verseNotesReturn = {
+            filter: (filterBox && filterBox.value) || '',
+            reading: true,
+            focusId: btn.getAttribute('data-focus') || '',
+            focusKey: k,
+            label: formatNoteRefLabel(k),
+            scrollTop: panel ? panel.scrollTop || 0 : 0,
+            fromKey: fromKey || '',
+            fromLabel: fromLabel || '',
+            chapterOnly: chapterOnly
+          };
+          updateNotesReturnBar();
+          closeOverlay(overlay);
+          await openNote(k);
+        };
+      });
+      $$('.note-open-verse', overlay).forEach((btn) => {
+        btn.onclick = () => leaveForVerse(btn.getAttribute('data-key'), btn.getAttribute('data-focus'), true);
+      });
+      paintSummaryButton();
+      return;
+    }
     el.innerHTML = shown.map((it, i) => `
-      <button type="button" class="xref-item note-list-row" data-idx="${i}" style="width:100%;text-align:left;margin-bottom:0.45rem;min-height:52px">
+      <button type="button" class="xref-item note-list-row" data-idx="${i}" data-focus="${attrEsc(it.id)}" style="width:100%;text-align:left;margin-bottom:0.45rem;min-height:52px">
         <strong>${escapeHtml(it.labels.join(', ') || 'Note')}</strong>
         ${it.kind === 'shared' ? '<div class="trail-src">Shared note</div>' : ''}
         <div class="trail-src">${escapeHtml(snippet(it.text) || '(empty)')}</div>
@@ -5526,11 +6910,227 @@ async function openNotesList() {
     $$('.note-list-row', overlay).forEach(btn => {
       btn.onclick = () => openHit(shown[Number(btn.dataset.idx)]);
     });
+    paintSummaryButton();
   }
 
+  function shownNotes() {
+    const q = ((filterBox && filterBox.value) || '').trim().toLowerCase();
+    return items.filter(it => matches(it, q));
+  }
+
+  function notesPlain(shown) {
+    return notesReadingPlain(shown.map((it) => {
+      const p = bible.parseKey(it.openKey || (it.keys && it.keys[0]) || '');
+      const rangeLabel = it.range && p
+        ? fullRangeLabel(p.bookId, p.chapter, it.range)
+        : ((it.labels && it.labels.length) ? it.labels.join(', ') : 'Note');
+      return {
+        heading: rangeLabel,
+        body: String(it.text || '').replace(/\s+$/g, '')
+      };
+    }));
+  }
+
+  function chapterFromKey(key) {
+    const parsed = bible.parseKey(key) || {};
+    const meta = bible.CANONICAL_BOOKS.find(b => b.id === parsed.bookId);
+    const name = meta ? meta.name : (parsed.bookId || '');
+    return name && parsed.chapter ? (name + ' ' + parsed.chapter) : '';
+  }
+
+  function chapterOnScreen(shown) {
+    const chapters = [];
+    (shown || []).forEach((it) => {
+      (it.keys || []).forEach((k) => {
+        const label = chapterFromKey(k);
+        if (label && chapters.indexOf(label) < 0) chapters.push(label);
+      });
+    });
+    if (chapters.length === 1) return chapters[0];
+    const panel = overlay.querySelector('.panel');
+    const arts = Array.from(overlay.querySelectorAll('.note-read, .note-list-row'));
+    if (panel && arts.length) {
+      const sticky = overlay.querySelector('.hop-gold');
+      const edge = sticky ? sticky.getBoundingClientRect().bottom : (panel.getBoundingClientRect().top + 12);
+      const visible = arts.find((el) => el.getBoundingClientRect().bottom > edge + 8) || arts[0];
+      const keyBtn = visible.querySelector('[data-key]');
+      if (keyBtn) {
+        const fromKey = chapterFromKey(keyBtn.getAttribute('data-key'));
+        if (fromKey) return fromKey;
+      }
+      const head = visible.querySelector('h3') || visible.querySelector('strong');
+      const text = head ? String(head.textContent || '').trim() : '';
+      const cut = text.replace(/:\d+.*$/, '').trim();
+      if (cut) return cut;
+    }
+    return '';
+  }
+
+  function captureNotesPlace() {
+    const panel = overlay.querySelector('.panel');
+    const arts = Array.from(overlay.querySelectorAll('.note-read, .note-list-row'));
+    let focusId = '';
+    let focusKey = '';
+    if (panel && arts.length) {
+      const sticky = overlay.querySelector('.hop-gold');
+      const edge = sticky ? sticky.getBoundingClientRect().bottom : (panel.getBoundingClientRect().top + 12);
+      const visible = arts.find((el) => el.getBoundingClientRect().bottom > edge + 8) || arts[0];
+      focusId = visible.getAttribute('data-focus') || '';
+      const keyBtn = visible.querySelector('[data-key]');
+      focusKey = keyBtn ? (keyBtn.getAttribute('data-key') || '') : '';
+    }
+    return {
+      filter: (filterBox && filterBox.value) || '',
+      reading: !!reading,
+      focusId,
+      focusKey,
+      label: focusKey ? formatNoteRefLabel(focusKey) : (chapterOnScreen(shownNotes()) || 'verse notes'),
+      scrollTop: panel ? panel.scrollTop || 0 : 0
+    };
+  }
+
+  function paintSummaryButton() {
+    if (!summaryBtn) return;
+    const title = chapterOnScreen(shownNotes());
+    const hopTitle = summaryHop && summaryHop.title;
+    const labelTitle = title || hopTitle || '';
+    if (!labelTitle) {
+      summaryBtn.hidden = true;
+      return;
+    }
+    summaryBtn.hidden = false;
+    const returning = hopTitle && (!title || hopTitle.toLowerCase() === title.toLowerCase());
+    summaryBtn.textContent = returning
+      ? ('Back to chapter summary · ' + hopTitle)
+      : ('Chapter summary · ' + labelTitle);
+  }
+
+  async function openSummaryFromNotes() {
+    const title = chapterOnScreen(shownNotes()) || (summaryHop && summaryHop.title) || '';
+    if (!title) {
+      showAppStatus('Filter to one chapter first.', 'fail');
+      return;
+    }
+    const notesPlace = (summaryBtn && summaryBtn._place) || captureNotesPlace();
+    const same = summaryHop && String(summaryHop.title || '').toLowerCase() === title.toLowerCase();
+    const listReturn = same && summaryHop.listReturn ? summaryHop.listReturn : null;
+    const summaryPlace = same ? summaryHop.summaryPlace : null;
+    summaryHop = {
+      title,
+      from: same ? (summaryHop.from || 'notes') : 'notes',
+      notesPlace,
+      summaryPlace,
+      listReturn,
+      versePlace: same ? summaryHop.versePlace : null,
+      summaryId: same ? summaryHop.summaryId : null
+    };
+    closeOverlay(overlay);
+    if (summaryHop.from === 'summary-list' && listReturn && !summaryPlace) {
+      await openSummaryNotesList(listReturn);
+      return;
+    }
+    await openChapterSummaryAt(title, summaryPlace);
+  }
+
+  function notesTitle(shown) {
+    const chapters = [];
+    shown.forEach((it) => {
+      (it.keys || []).forEach((k) => {
+        const parsed = bible.parseKey(k) || {};
+        const meta = bible.CANONICAL_BOOKS.find(b => b.id === parsed.bookId);
+        const name = meta ? meta.name : (parsed.bookId || '');
+        const label = name && parsed.chapter ? (name + ' ' + parsed.chapter) : '';
+        if (label && chapters.indexOf(label) < 0) chapters.push(label);
+      });
+    });
+    if (chapters.length === 1) return chapters[0];
+    const q = ((filterBox && filterBox.value) || '').trim();
+    return q || 'Verse notes';
+  }
+
+  async function copyShown() {
+    const shown = shownNotes();
+    if (!shown.length) {
+      showAppStatus('No notes to copy.', 'fail');
+      return;
+    }
+    const ok = await copyText(notesPlain(shown));
+    showAppStatus(ok ? ('Copied ' + shown.length + (shown.length === 1 ? ' note.' : ' notes.')) : 'Could not copy.', ok ? 'ok' : 'fail');
+  }
+
+  function printShown() {
+    const shown = shownNotes();
+    if (!shown.length) {
+      showAppStatus('No notes to print.', 'fail');
+      return;
+    }
+    printStudyPage({
+      title: notesTitle(shown),
+      kind: 'Verse notes',
+      blocks: shown.map((it) => ({
+        heading: (it.labels && it.labels.length) ? it.labels.join(', ') : 'Note',
+        body: String(it.text || '').replace(/\s+$/g, '')
+      }))
+    });
+  }
+
+  const readBtn = $('#notes-read', overlay);
+  const printBtn = $('#notes-print', overlay);
+  const copyBtn = $('#notes-copy', overlay);
+  const hint = $('#notes-hint', overlay);
+  if (readBtn) readBtn.onclick = () => {
+    reading = !reading;
+    readBtn.textContent = reading ? 'Back to list' : 'Read these notes';
+    if (hint) {
+      hint.textContent = reading
+        ? 'Reading the notes on screen, in verse order. A blank line separates each note. Open goes to that verse. Back to notes returns here.'
+        : 'Tap a row to open that verse and its note. Filter matches the note text and the reference. Read, Copy, and Print use the notes on screen, in verse order, with a blank line between notes. Open a verse, then Back to notes returns to this same place.';
+    }
+    renderList();
+  };
+  if (printBtn) printBtn.onclick = printShown;
+  if (copyBtn) copyBtn.onclick = copyShown;
   if (filterBox) filterBox.oninput = renderList;
+  if (resume && resume.filter && filterBox) filterBox.value = resume.filter;
+  if (resume && resume.reading) {
+    reading = true;
+    if (readBtn) readBtn.textContent = 'Back to list';
+    if (hint) hint.textContent = 'Reading the notes on screen, in verse order. A blank line separates each note. Open goes to that verse. Back to notes returns here.';
+  }
   renderList();
-  setTimeout(() => filterBox && filterBox.focus(), 80);
+  function landNotes() {
+    if (!resume) return;
+    const panel = overlay.querySelector('.panel');
+    if (panel && typeof resume.scrollTop === 'number') panel.scrollTop = resume.scrollTop;
+    if (resume.focusId || resume.focusKey) {
+      if (typeof resume.scrollTop === 'number') {
+        const want = String(resume.focusId || '');
+        let art = want ? Array.from(overlay.querySelectorAll('[data-focus]')).find((el) => el.getAttribute('data-focus') === want) : null;
+        if (!art && resume.focusKey) {
+          const keyBtn = Array.from(overlay.querySelectorAll('[data-key]')).find((el) => el.getAttribute('data-key') === String(resume.focusKey));
+          art = keyBtn && (keyBtn.closest('.note-read') || keyBtn.closest('.note-list-row'));
+        }
+        overlay.querySelectorAll('.note-return-here').forEach((el) => el.classList.remove('note-return-here'));
+        if (art) art.classList.add('note-return-here');
+      } else {
+        scrollPanelToFocus(overlay, resume.focusId, resume.focusKey);
+      }
+    }
+  }
+  if (resume && (resume.focusId || resume.focusKey || typeof resume.scrollTop === 'number')) {
+    setTimeout(landNotes, 30);
+    setTimeout(landNotes, 180);
+    setTimeout(landNotes, 420);
+  } else {
+    setTimeout(() => filterBox && filterBox.focus(), 80);
+  }
+  if (summaryBtn) {
+    summaryBtn.addEventListener('pointerdown', () => {
+      summaryBtn._place = captureNotesPlace();
+    }, true);
+    summaryBtn.onclick = () => openSummaryFromNotes();
+  }
+  paintSummaryButton();
 }
 
 
@@ -5561,6 +7161,7 @@ function summaryQuestionsHtml() {
 }
 
 let minimizedSummary = null;
+let summaryHop = null;
 
 function updateSummaryChip() {
   const chip = document.getElementById('summary-chip');
@@ -5599,6 +7200,24 @@ function summaryAnswersFromNote(note, kind) {
   return out;
 }
 
+/** Recover answers that were saved only in the joined summary text. */
+function answersFromSummaryText(text, lines) {
+  const out = lines.map(() => '');
+  const src = String(text || '');
+  if (!src.trim()) return out;
+  const markers = lines.map((line, i) => ({ i, line: String(line || '') })).filter(m => m.line);
+  if (!markers.length) return out;
+  for (let m = 0; m < markers.length; m++) {
+    const start = src.indexOf(markers[m].line);
+    if (start < 0) continue;
+    const after = start + markers[m].line.length;
+    const next = m + 1 < markers.length ? src.indexOf(markers[m + 1].line, after) : -1;
+    const chunk = (next >= 0 ? src.slice(after, next) : src.slice(after)).replace(/^\s+/, '').replace(/\s+$/, '');
+    if (chunk) out[markers[m].i] = chunk;
+  }
+  return out;
+}
+
 function joinSummaryText(lines, answers) {
   const parts = [];
   for (let i = 0; i < lines.length; i++) {
@@ -5608,11 +7227,222 @@ function joinSummaryText(lines, answers) {
   return parts.join('\n\n');
 }
 
+function caretLineTop(el) {
+  if (!el) return 0;
+  const style = getComputedStyle(el);
+  const line = parseFloat(style.lineHeight) || 24;
+  const pad = parseFloat(style.paddingTop) || 0;
+  const value = String(el.value || '').slice(0, el.selectionStart || 0);
+  const lines = value.split('\n').length;
+  return el.getBoundingClientRect().top + pad + Math.max(0, lines - 1) * line;
+}
+
+/** Grow a note box without letting the browser yank the caret to the top of the panel. */
+function studyScrollHost(el) {
+  if (!el || !el.closest) return null;
+  return el.closest('.cs-scroll') || el.closest('.panel');
+}
+
 function growSummaryBox(el) {
   if (!el) return;
+  // These boxes use a stable max-height + internal scroll. Do not grow/reset them
+  // or the caret and scroll position jump.
+  if (el.id === 'gn-text' || (el.classList && (el.classList.contains('cs-answer') || el.classList.contains('cs-note')))) return;
+  const host = studyScrollHost(el);
+  const prev = host ? host.scrollTop : 0;
+  const topBefore = el.getBoundingClientRect().top;
+  el.style.overflowY = 'hidden';
   el.style.height = 'auto';
-  const next = Math.max(96, el.scrollHeight || 0);
+  let next = Math.max(120, (el.scrollHeight || 0) + 8);
+  // Cap so the box stays usable; switch to internal scroll only if content is very long.
+  // Chapter-study summary boxes get a higher cap so selection is not fighting an inner scroll.
+  const isCsAnswer = el.classList && el.classList.contains('cs-answer');
+  const maxH = isCsAnswer
+    ? Math.min(window.innerHeight * 0.62, 720)
+    : Math.min(window.innerHeight * 0.38, 420);
+  if (next > maxH) {
+    next = maxH;
+    el.style.overflowY = 'auto';
+  } else {
+    el.style.overflowY = 'hidden';
+  }
   el.style.height = next + 'px';
+  el.scrollTop = 0;
+  if (host) {
+    const delta = el.getBoundingClientRect().top - topBefore;
+    host.scrollTop = prev + delta;
+  }
+  // For chapter study boxes, do not fight the scroll position while the user is typing.
+  // The pin happens on focus and keyboard resize only.
+  if (!(host && host.classList && host.classList.contains('cs-scroll'))) {
+    keepCaretComfortable(el);
+  }
+  const locked = host ? host.scrollTop : 0;
+  requestAnimationFrame(() => {
+    if (!host || document.activeElement !== el) return;
+    if (!(host.classList && host.classList.contains('cs-scroll'))) {
+      host.scrollTop = locked;
+      keepCaretComfortable(el);
+    }
+  });
+}
+
+/** Keep the typing line in the visible area, below any sticky gold hop button. Never pin it to the top. */
+function keepCaretComfortable(el) {
+  const host = studyScrollHost(el);
+  if (!host || !el) return;
+  const inChapterStudy = host.classList && host.classList.contains('cs-scroll');
+  const sticky = inChapterStudy ? null : host.querySelector('.hop-gold');
+  const stickyH = sticky ? sticky.getBoundingClientRect().height : 0;
+  const hostRect = host.getBoundingClientRect();
+  // Use visualViewport so the caret stays above the on-screen keyboard
+  let visibleBottom = window.innerHeight;
+  if (window.visualViewport) {
+    visibleBottom = window.visualViewport.offsetTop + window.visualViewport.height;
+  }
+  const topLimit = hostRect.top + stickyH + 16;
+  const bottomLimit = Math.min(hostRect.bottom, visibleBottom) - 48;
+  const line = parseFloat(getComputedStyle(el).lineHeight) || 24;
+  const caret = caretLineTop(el);
+  if (caret + line > bottomLimit) host.scrollTop += (caret + line) - bottomLimit;
+  else if (caret < topLimit) host.scrollTop -= topLimit - caret;
+}
+
+/** Keep the caret visible above the keyboard while editing chapter-study notes/summary. */
+
+/** While the user is dragging to select text inside a chapter-study box,
+ *  stop parent scroll and settle loops so the selection gesture is not stolen. */
+function pauseChapterStudySettleWhileSelecting(box) {
+  // Intentionally a no-op.
+  // Previous version locked the scroll host overflow and set touch-action:none
+  // on pointerdown. That interrupted native text selection and copy gestures
+  // inside the chapter-summary answer boxes (especially on touch devices).
+  // Do not re-enable host locking while the user is interacting with these textareas.
+  if (box) box._csSelectPause = true;
+}
+
+/** Scroll the host so the bottom of the focused box (and the caret) stays visible. */
+function revealChapterStudyBoxBottom(box) {
+  if (!box || box._csSelecting) return;
+  const host = box.closest('.cs-scroll');
+  if (!host) return;
+  const vv = window.visualViewport;
+  const visibleBottom = vv ? (vv.offsetTop + vv.height) : window.innerHeight;
+  const hostRect = host.getBoundingClientRect();
+  const boxRect = box.getBoundingClientRect();
+  // Keep a small margin under the box so the bottom edge and caret are not cut off
+  const margin = 16;
+  const availBottom = Math.min(hostRect.bottom, visibleBottom) - margin;
+  if (boxRect.bottom > availBottom) {
+    host.scrollTop += (boxRect.bottom - availBottom);
+  } else if (boxRect.top < hostRect.top + 8) {
+    // Box is partly above the host; bring its top into view without hiding the bottom
+    host.scrollTop -= (hostRect.top + 8 - boxRect.top);
+  }
+}
+
+/** Gently correct position a few times after focus so the browser cannot hide the bottom. */
+function settleChapterStudyBox(box) {
+  // Disabled: repeated reveal calls caused the fast up-down jump.
+  // Native textarea scrolling + one-time scrollIntoView on focus is enough.
+  return;
+}
+
+function attachChapterStudyKeyboardFix(box) {
+  if (!box || box._csKbFix) return;
+  box._csKbFix = true;
+  // Gentle one-time bring-into-view on focus only. No repeated adjustments,
+  // no visualViewport fighting — that was the source of the fast up-down motion.
+  box.addEventListener('focus', () => {
+    setTimeout(() => {
+      if (document.activeElement !== box) return;
+      try {
+        box.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+      } catch (_) {
+        box.scrollIntoView({ block: 'nearest' });
+      }
+    }, 50);
+  });
+}
+
+
+// ---------- Note dash guard (v6.99.36) ----------
+// Reverses unwanted device/keyboard rewrites of bare "v" + digits into dashed form
+// (e.g. v15 → v1-5) inside free-text note fields. Intentional dashes are left alone.
+function isNoteDashGuardField(el) {
+  if (!el || el.tagName !== 'TEXTAREA') return false;
+  return el.id === 'note-text' || el.id === 'chain-note' || el.id === 'sn-legacy' || el.id === 'gn-text' ||
+    (el.classList && (el.classList.contains('sn-answer') || el.classList.contains('cs-note')));
+}
+
+function guardNoteVNumberDash(el, ev) {
+  if (!el || el._vGuardBusy) return;
+  const cur = String(el.value || '');
+  const prev = el._vGuardPrev;
+  el._vGuardPrev = cur;
+  if (prev == null || prev === cur) return;
+
+  if (!el._vGuardOnce) el._vGuardOnce = new Set();
+  for (const c of [...el._vGuardOnce]) {
+    if (prev.indexOf(c) === -1 && cur.indexOf(c) === -1) el._vGuardOnce.delete(c);
+  }
+
+  const inputType = ev && ev.inputType ? ev.inputType : '';
+  const isReplacement = /replacement|composition|fromComposition/i.test(inputType);
+
+  const re = /v(\d)-(\d+)/gi;
+  const matches = [];
+  const seen = new Set();
+  let m;
+  while ((m = re.exec(cur)) !== null) {
+    const full = m[0];
+    if (seen.has(full)) continue;
+    seen.add(full);
+    matches.push({ full: full, concat: full.charAt(0) + m[1] + m[2] });
+  }
+  if (!matches.length) return;
+
+  let fixed = cur;
+  const toMark = [];
+  for (const item of matches) {
+    if (el._vGuardOnce.has(item.concat)) continue;
+    // Reverse if undashed form was present, or if this looks like a system replacement
+    // that introduced the dash (covers keyboard rewriting "v15" or completing "v1-" -> "v1-6").
+    if (prev.indexOf(item.concat) !== -1 || isReplacement) {
+      fixed = fixed.split(item.full).join(item.concat);
+      toMark.push(item.concat);
+    }
+  }
+  if (!toMark.length || fixed === cur) return;
+
+  el._vGuardBusy = true;
+  const pos = typeof el.selectionStart === 'number' ? el.selectionStart : fixed.length;
+  el.value = fixed;
+  const dashesBefore = (cur.slice(0, pos).match(/v\d-\d+/gi) || []).length;
+  const nextPos = Math.max(0, Math.min(fixed.length, pos - dashesBefore));
+  try { el.setSelectionRange(nextPos, nextPos); } catch (_) {}
+  el._vGuardPrev = fixed;
+  for (const c of toMark) el._vGuardOnce.add(c);
+  el._vGuardBusy = false;
+}
+
+function installTypingScrollGuard() {
+  if (installTypingScrollGuard.done) return;
+  installTypingScrollGuard.done = true;
+  document.addEventListener('focusin', (ev) => {
+    const el = ev.target;
+    if (!isNoteDashGuardField(el)) return;
+    el._vGuardPrev = String(el.value || '');
+  }, true);
+  document.addEventListener('input', (ev) => {
+    const el = ev.target;
+    if (!el || el.tagName !== 'TEXTAREA') return;
+    if (!el.closest('#overlay-root, .overlay, body')) return;
+    if (isNoteDashGuardField(el)) guardNoteVNumberDash(el, ev);
+    const grow = el.classList.contains('sn-answer') || el.id === 'sn-legacy' || el.id === 'note-text' || el.id === 'chain-note';
+    if (!grow) return;
+    growSummaryBox(el);
+  }, true);
 }
 
 function readSummaryAnswerBoxes(overlay, n) {
@@ -5628,11 +7458,34 @@ function renderSummaryAnswerBoxes(overlay, kind, ref, answers) {
   const lines = summaryQuestionLines(kind, ref);
   host.innerHTML = lines.map((line, i) => `
     <p class="sn-q-label">${escapeHtml(line)}</p>
-    <textarea class="note-input sn-answer" data-idx="${i}" placeholder="Answer. No length limit.">${escapeHtml(answers[i] || '')}</textarea>
+    <textarea class="note-input sn-answer" data-idx="${i}" placeholder="Answer. No length limit." autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">${escapeHtml(answers[i] || '')}</textarea>
+    <button type="button" class="sn-copy-answer" data-idx="${i}" style="width:100%;margin:0.1rem 0 0.5rem;min-height:40px;font-size:0.95rem">Copy this answer</button>
   `).join('');
   host.querySelectorAll('textarea.sn-answer').forEach(el => {
-    el.addEventListener('input', () => growSummaryBox(el));
+    el.addEventListener('keydown', (e) => e.stopPropagation());
+    el.addEventListener('keyup', (e) => e.stopPropagation());
+    el.addEventListener('input', (e) => {
+      e.stopPropagation();
+      growSummaryBox(el);
+    });
     growSummaryBox(el);
+  });
+  host.querySelectorAll('button.sn-copy-answer').forEach((btn) => {
+    btn.onclick = async () => {
+      const i = Number(btn.dataset.idx);
+      const box = host.querySelector('textarea.sn-answer[data-idx="' + i + '"]');
+      const text = box ? String(box.value || '') : '';
+      if (!text.trim()) {
+        showAppStatus('Nothing to copy.', 'fail');
+        return;
+      }
+      try {
+        const ok = await copyText(text);
+        showAppStatus(ok ? 'Copied this answer.' : 'Could not copy.', ok ? 'ok' : 'fail');
+      } catch (_) {
+        showAppStatus('Could not copy this answer.', 'fail');
+      }
+    };
   });
 }
 
@@ -5645,17 +7498,63 @@ function refreshSummaryLabels(overlay) {
   });
 }
 
+function chapterTitleFromKey(key) {
+  const parsed = bible.parseKey(key) || {};
+  const meta = bible.CANONICAL_BOOKS.find((b) => b.id === parsed.bookId);
+  const name = meta ? meta.name : '';
+  return name && parsed.chapter ? (name + ' ' + parsed.chapter) : '';
+}
+
+function captureVerseNotePlace(overlay, key) {
+  const box = $('#note-text', overlay);
+  const panel = overlay.querySelector('.panel');
+  return {
+    key,
+    label: formatNoteRefLabel(key),
+    start: box ? box.selectionStart || 0 : 0,
+    end: box ? box.selectionEnd || 0 : 0,
+    scroll: box ? box.scrollTop || 0 : 0,
+    panelScroll: panel ? panel.scrollTop || 0 : 0
+  };
+}
+
+function restoreVerseNotePlace(overlay, place) {
+  if (!overlay || !place) return;
+  const box = $('#note-text', overlay);
+  const panel = overlay.querySelector('.panel');
+  if (!box) return;
+  try { box.focus({ preventScroll: true }); } catch (_) { box.focus(); }
+  const max = box.value.length;
+  const start = Math.max(0, Math.min(Number(place.start) || 0, max));
+  const end = Math.max(start, Math.min(Number(place.end) || start, max));
+  try { box.setSelectionRange(start, end); } catch (_) {}
+  box.scrollTop = Number(place.scroll) || 0;
+  if (panel) panel.scrollTop = Number(place.panelScroll) || 0;
+}
+
+function visibleSummaryBox(overlay) {
+  const panel = overlay && overlay.querySelector('.panel');
+  const boxes = Array.from(overlay.querySelectorAll('textarea.sn-answer'));
+  if (!panel || !boxes.length) return 0;
+  const sticky = overlay.querySelector('.hop-gold');
+  const edge = sticky ? sticky.getBoundingClientRect().bottom : panel.getBoundingClientRect().top;
+  const hit = boxes.find((el) => el.getBoundingClientRect().bottom > edge + 8);
+  return hit ? boxes.indexOf(hit) : 0;
+}
+
 function captureSummaryPlace(overlay) {
   const title = $('#sn-title', overlay);
   const panel = overlay.querySelector('.panel');
   const active = document.activeElement;
   const boxes = Array.from(overlay.querySelectorAll('textarea.sn-answer'));
+  const seen = visibleSummaryBox(overlay);
+  const remembered = overlay._summaryCursor;
   const place = {
     field: 'answer',
-    box: 0,
-    start: 0,
-    end: 0,
-    scroll: 0,
+    box: remembered && remembered.box >= 0 ? remembered.box : seen,
+    start: remembered ? (remembered.start || 0) : 0,
+    end: remembered ? (remembered.end || 0) : 0,
+    scroll: remembered ? (remembered.scroll || 0) : 0,
     titleStart: title ? title.selectionStart || 0 : 0,
     titleEnd: title ? title.selectionEnd || 0 : 0,
     panelScroll: panel ? panel.scrollTop || 0 : 0
@@ -5680,12 +7579,14 @@ function restoreSummaryPlace(overlay, place) {
   const title = $('#sn-title', overlay);
   const panel = overlay.querySelector('.panel');
   const boxes = Array.from(overlay.querySelectorAll('textarea.sn-answer'));
+  overlay.querySelectorAll('.sn-return-here').forEach((el) => el.classList.remove('sn-return-here'));
   if (place.field === 'title' && title) {
     try { title.focus({ preventScroll: true }); } catch (_) { title.focus(); }
     const tMax = title.value.length;
     const tStart = Math.max(0, Math.min(Number(place.titleStart) || 0, tMax));
     const tEnd = Math.max(tStart, Math.min(Number(place.titleEnd) || tStart, tMax));
     try { title.setSelectionRange(tStart, tEnd); } catch (_) {}
+    title.classList.add('sn-return-here');
   } else if (boxes.length) {
     const idx = Math.max(0, Math.min(Number(place.box) || 0, boxes.length - 1));
     const note = boxes[idx];
@@ -5695,6 +7596,17 @@ function restoreSummaryPlace(overlay, place) {
     const end = Math.max(start, Math.min(Number(place.end) || start, max));
     try { note.setSelectionRange(start, end); } catch (_) {}
     note.scrollTop = Number(place.scroll) || 0;
+    note.classList.add('sn-return-here');
+    const label = overlay.querySelectorAll('.sn-q-label')[idx];
+    if (label) label.classList.add('sn-return-here');
+    if (panel) {
+      const sticky = overlay.querySelector('.hop-gold');
+      const gap = sticky ? (sticky.getBoundingClientRect().height + 12) : 12;
+      const panelRect = panel.getBoundingClientRect();
+      const noteRect = note.getBoundingClientRect();
+      panel.scrollTop += noteRect.top - panelRect.top - gap;
+    }
+    return;
   }
   if (panel) panel.scrollTop = Number(place.panelScroll) || 0;
 }
@@ -5714,6 +7626,103 @@ function chapterSummaryTitle() {
   return book.name + ' ' + currentChapter;
 }
 
+function earliestSummaryNote(list, title) {
+  const wanted = String(title || '').trim().toLowerCase();
+  const hits = (list || []).filter((n) => n && n.kind !== 'book' && String(n.title || '').trim().toLowerCase() === wanted);
+  hits.sort((a, b) => {
+    const ta = Date.parse(a.createdAt || '') || 0;
+    const tb = Date.parse(b.createdAt || '') || 0;
+    if (ta !== tb) return ta - tb;
+    return String(a.id || '').localeCompare(String(b.id || ''));
+  });
+  return hits[0] || null;
+}
+
+/** Prefer the note with the most non-empty answers, then most recently updated. */
+function fullestSummaryNote(list, title) {
+  const wanted = String(title || '').trim().toLowerCase();
+  const hits = (list || []).filter((n) => n && n.kind !== 'book' && String(n.title || '').trim().toLowerCase() === wanted);
+  if (!hits.length) return null;
+  function score(n) {
+    const ans = Array.isArray(n.answers) ? n.answers : [];
+    let filled = 0;
+    for (const a of ans) if (String(a || '').trim()) filled++;
+    const updated = Date.parse(n.updatedAt || n.createdAt || '') || 0;
+    return { filled, updated };
+  }
+  hits.sort((a, b) => {
+    const sa = score(a), sb = score(b);
+    if (sa.filled !== sb.filled) return sb.filled - sa.filled;
+    if (sa.updated !== sb.updated) return sb.updated - sa.updated;
+    return String(a.id || '').localeCompare(String(b.id || ''));
+  });
+  return hits[0];
+}
+
+async function openChapterSummaryAt(title, place) {
+  const wanted = String(title || '').trim();
+  if (!wanted) {
+    showAppStatus('Open a chapter first.', 'fail');
+    return;
+  }
+  let list = [];
+  try { list = await storage.getAllSummaryNotes(); } catch (_) { list = []; }
+  const found = earliestSummaryNote(list, wanted);
+  const note = Object.assign({}, found || { kind: 'chapter', title: wanted, text: '' }, {
+    title: (found && found.title) || wanted,
+    _place: place || null,
+    _fromNotes: true
+  });
+  openSummaryNoteEditor(note);
+}
+
+function verseOnScreenKey() {
+  const main = document.getElementById('main');
+  if (!main) return '';
+  const verses = Array.from(main.querySelectorAll('.verse'));
+  if (!verses.length) return '';
+  const edge = main.getBoundingClientRect().top + 8;
+  const hit = verses.find((el) => el.getBoundingClientRect().bottom > edge + 24) || verses[0];
+  return hit.dataset.key || '';
+}
+
+function applyVerseNoteIndicator(key, on) {
+  const verse = document.getElementById('v-' + String(key || '').replace(/\./g, '-'));
+  if (!verse) return;
+  const noteBtn = verse.querySelector('.verse-actions button[data-act="note"]');
+  if (noteBtn) noteBtn.classList.toggle('has-content', !!on);
+  const dots = verse.querySelector('.verse-dots');
+  if (!dots) return;
+  let pill = dots.querySelector('.verse-dot.note');
+  if (on && !pill) {
+    pill = document.createElement('button');
+    pill.type = 'button';
+    pill.className = 'verse-dot note';
+    pill.dataset.act = 'note';
+    pill.dataset.key = key;
+    pill.title = 'Note';
+    pill.textContent = 'Note';
+    const xref = dots.querySelector('.verse-dot.xref');
+    const chain = dots.querySelector('.verse-dot.chain');
+    dots.insertBefore(pill, xref || chain || null);
+  } else if (!on && pill) {
+    pill.remove();
+  }
+}
+
+async function paintVerseNoteState(key) {
+  if (!key) return;
+  let on = false;
+  try {
+    const rec = await storage.getNoteRecord(key);
+    const shared = await storage.findSharedNoteForVerse(key);
+    const recOn = !!(rec && (String(rec.text || '').trim() || (Array.isArray(rec.imageIds) && rec.imageIds.length)));
+    const sharedOn = !!(shared && (String(shared.text || shared.body || shared.note || '').trim() || (Array.isArray(shared.imageIds) && shared.imageIds.length)));
+    on = recOn || sharedOn;
+  } catch (_) {}
+  applyVerseNoteIndicator(key, on);
+}
+
 async function openChapterSummary() {
   const title = chapterSummaryTitle();
   if (!title) {
@@ -5722,12 +7731,109 @@ async function openChapterSummary() {
   }
   let list = [];
   try { list = await storage.getAllSummaryNotes(); } catch (_) { list = []; }
-  const found = list.find((n) => n && n.kind !== 'book' && String(n.title || '').trim().toLowerCase() === title.toLowerCase());
+  const found = earliestSummaryNote(list, title);
   if (found && minimizedSummary && minimizedSummary.id === found.id) {
     reopenMinimizedSummary();
     return;
   }
+  const key = verseOnScreenKey();
+  summaryHop = {
+    title,
+    from: 'reading',
+    versePlace: key ? { key, label: formatNoteRefLabel(key) } : null,
+    notesPlace: null,
+    summaryPlace: null,
+    listReturn: null,
+    summaryId: found && found.id
+  };
   openSummaryNoteEditor(found || { kind: 'chapter', title, text: '' });
+}
+
+
+function gnDraftKey(id) {
+  return 'kjv-gn-draft:' + (id || 'new');
+}
+function loadGnDraft(id) {
+  try {
+    const raw = localStorage.getItem(gnDraftKey(id));
+    return raw ? JSON.parse(raw) : null;
+  } catch (_) { return null; }
+}
+function saveGnDraft(id, data) {
+  try {
+    const key = gnDraftKey(id);
+    const title = String((data && data.title) || '').trim();
+    const text = String((data && data.text) || '');
+    if (title || text.trim()) localStorage.setItem(key, JSON.stringify({ title, text, ts: Date.now() }));
+    else localStorage.removeItem(key);
+  } catch (_) {}
+}
+function clearGnDraft(id) {
+  try { localStorage.removeItem(gnDraftKey(id)); } catch (_) {}
+}
+function snDraftKey(id) {
+  return 'kjv-sn-draft:' + (id || 'new');
+}
+function loadSnDraft(id) {
+  try {
+    const raw = localStorage.getItem(snDraftKey(id));
+    return raw ? JSON.parse(raw) : null;
+  } catch (_) { return null; }
+}
+function saveSnDraft(id, data) {
+  try {
+    const key = snDraftKey(id);
+    const title = String((data && data.title) || '').trim();
+    const answers = Array.isArray(data && data.answers) ? data.answers : [];
+    const legacy = String((data && data.legacyText) || '');
+    const has = title || legacy.trim() || answers.some(a => String(a || '').trim());
+    if (has) localStorage.setItem(key, JSON.stringify({ title, answers, legacyText: legacy, ts: Date.now() }));
+    else localStorage.removeItem(key);
+  } catch (_) {}
+}
+function clearSnDraft(id) {
+  try { localStorage.removeItem(snDraftKey(id)); } catch (_) {}
+}
+function wireDraftListeners(els, persist, overlay) {
+  const list = (els || []).filter(Boolean);
+  let disposed = false;
+  let timer = null;
+  const safePersist = () => { if (!disposed) persist(); };
+  const debounced = () => {
+    if (disposed) return;
+    clearTimeout(timer);
+    timer = setTimeout(safePersist, 350);
+  };
+  list.forEach(el => {
+    el.addEventListener('input', debounced);
+    el.addEventListener('blur', safePersist);
+  });
+  const onVis = () => { if (document.visibilityState === 'hidden') safePersist(); };
+  const onUnload = () => safePersist();
+  document.addEventListener('visibilitychange', onVis);
+  window.addEventListener('beforeunload', onUnload);
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    clearTimeout(timer);
+    timer = null;
+    list.forEach(el => {
+      el.removeEventListener('input', debounced);
+      el.removeEventListener('blur', safePersist);
+    });
+    document.removeEventListener('visibilitychange', onVis);
+    window.removeEventListener('beforeunload', onUnload);
+  }
+  const closeBtn = overlay && overlay.querySelector('.close');
+  if (closeBtn) {
+    const prev = closeBtn.onclick;
+    closeBtn.onclick = (e) => {
+      safePersist();
+      dispose();
+      if (typeof prev === 'function') prev(e);
+    };
+  }
+  return dispose;
 }
 
 function openSummaryNoteEditor(existing) {
@@ -5737,23 +7843,39 @@ function openSummaryNoteEditor(existing) {
   }
   const isNew = !existing || !existing.id;
   const kind = 'chapter';
-  const titleValue = existing && existing.title ? existing.title : (chapterSummaryTitle() || '');
-  const legacyText = (!isNew && !Array.isArray(existing.answers))
+  const snId = existing && existing.id ? existing.id : null;
+  const snDraft = loadSnDraft(snId);
+  let titleValue = existing && existing.title ? existing.title : (chapterSummaryTitle() || '');
+  if (snDraft && snDraft.title) titleValue = snDraft.title;
+  let legacyText = (!isNew && !Array.isArray(existing.answers))
     ? String(existing.text || '')
     : String((existing && existing.legacyText) || '');
+  if (snDraft && typeof snDraft.legacyText === 'string') legacyText = snDraft.legacyText;
   const showLegacy = !!String(legacyText).trim();
+  const snDraftNote = (snDraft && (snDraft.title || (Array.isArray(snDraft.answers) && snDraft.answers.some(a => String(a || '').trim())) || String(snDraft.legacyText || '').trim()))
+    ? '<p class="theme-note" style="margin:0 0 0.4rem">Restored unsaved chapter summary draft.</p>'
+    : '';
   const overlay = showOverlay(`
     <div class="panel">
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.6rem">
         <h2 style="margin:0;border:none;padding:0">${isNew ? 'New summary note' : 'Edit summary note'}</h2>
         <button type="button" class="close" style="float:none;min-width:52px;min-height:52px;font-size:1.5rem">×</button>
       </div>
+      ${snDraftNote}
       <label style="display:block;font-size:0.9em;color:var(--text-dim);margin-bottom:0.3rem">Title</label>
       <input type="text" id="sn-title" class="search-box" placeholder="1 Samuel 12" value="${escapeHtml(titleValue)}" autocomplete="off" style="margin-bottom:0.35rem">
       <p style="margin:0 0 0.4rem;color:var(--text-dim);font-size:0.88em">Question lines are locked. Type only in the box under the question you are on. No length limit.</p>
+      <button type="button" id="sn-verse-notes" class="hop-gold" style="width:100%;margin:0 0 0.45rem;min-height:52px;background:#f4c430;color:#111;font-weight:800">Verse notes · ${escapeHtml(titleValue || 'this chapter')}</button>
+      ${existing && existing._fromNotes ? `<button type="button" id="sn-back-notes" class="hop-gold" style="width:100%;margin:0 0 0.45rem;min-height:52px;background:#f4c430;color:#111;font-weight:800">${escapeHtml((summaryHop && summaryHop.from === 'verse' && summaryHop.versePlace && summaryHop.versePlace.label) ? ('Back to ' + summaryHop.versePlace.label) : 'Back to verse notes')}</button>` : ''}
       ${showLegacy ? `<label class="sn-legacy-label" for="sn-legacy">Earlier single note — left as one box</label>
       <textarea class="note-input" id="sn-legacy">${escapeHtml(legacyText)}</textarea>` : ''}
       <div id="sn-answers"></div>
+      <div id="sn-images" class="sn-images" style="margin-top:1rem">
+        <p class="sn-q-label">Images</p>
+        <p style="margin:0 0 0.4rem;color:var(--text-dim);font-size:0.88em">Add one image, write its description, then add another if you need it.</p>
+        <div id="sn-img-list"></div>
+        <label class="note-add-image" style="display:inline-block;margin-top:0.4rem">Add image<input type="file" id="sn-img-file" accept="image/*" hidden></label>
+      </div>
       <button type="button" id="sn-min" style="width:100%;margin-top:1rem;min-height:52px;background:var(--accent);color:#111;font-weight:600">Minimize</button>
       <button type="button" id="sn-save" style="width:100%;margin-top:0.45rem;min-height:52px">Save</button>
       <button type="button" id="sn-print" style="width:100%;margin-top:0.45rem;min-height:52px">Print</button>
@@ -5763,16 +7885,96 @@ function openSummaryNoteEditor(existing) {
     </div>
   `);
   const close = () => closeOverlay(overlay);
-  $('.close', overlay).onclick = close;
-  $('#sn-cancel', overlay).onclick = close;
+  function leaveSummaryEditor(reopenList) {
+    const back = existing && existing._readReturn;
+    closeOverlay(overlay);
+    if (back) openSummaryNotesList(back);
+    else if (reopenList) openSummaryNotesList();
+  }
+  $('.close', overlay).onclick = () => leaveSummaryEditor(false);
+  $('#sn-cancel', overlay).onclick = () => leaveSummaryEditor(false);
   const answerCache = {
-    chapter: summaryAnswersFromNote(existing, 'chapter'),
+    chapter: (snDraft && Array.isArray(snDraft.answers)) ? snDraft.answers.slice() : summaryAnswersFromNote(existing, 'chapter'),
     book: summaryAnswersFromNote(existing, 'book')
   };
   let paintedKind = kind;
   function currentKind() {
     return 'chapter';
   }
+  const summaryImages = Array.isArray(existing && existing.chapterImages)
+    ? existing.chapterImages.map((im) => ({ id: String(im.id || ''), explanation: String(im.explanation || '') })).filter((im) => im.id)
+    : [];
+  async function paintSummaryImages() {
+    const listEl = $('#sn-img-list', overlay);
+    if (!listEl) return;
+    if (!summaryImages.length) {
+      listEl.innerHTML = '<p class="theme-note">No images for this chapter yet.</p>';
+      return;
+    }
+    listEl.innerHTML = summaryImages.map((im, i) =>
+      '<article class="img-card">' +
+        '<p class="img-card-n">Image ' + (i + 1) + '</p>' +
+        '<button type="button" class="img-card-open" data-src-id="' + escapeHtml(im.id) + '" aria-label="Open image ' + (i + 1) + ' full size">' +
+          '<img class="img-card-pic" alt="Image ' + (i + 1) + '" data-src-id="' + escapeHtml(im.id) + '">' +
+          '<span class="img-card-hint">Tap for full size</span>' +
+        '</button>' +
+        '<label class="img-card-label">Description</label>' +
+        '<textarea class="img-card-text sn-img-exp" data-i="' + i + '" rows="5" placeholder="What does this image show?"></textarea>' +
+        '<button type="button" class="img-card-remove sn-img-del" data-i="' + i + '">Remove this image</button>' +
+      '</article>'
+    ).join('');
+    listEl.querySelectorAll('.sn-img-exp').forEach((box) => {
+      const i = Number(box.dataset.i);
+      box.value = summaryImages[i] ? (summaryImages[i].explanation || '') : '';
+    });
+    for (const img of listEl.querySelectorAll('img[data-src-id]')) {
+      const url = await noteImageObjectUrl(img.getAttribute('data-src-id'));
+      if (url) img.src = url;
+    }
+    listEl.querySelectorAll('.img-card-open').forEach((btn) => {
+      btn.onclick = async () => {
+        const url = await noteImageObjectUrl(btn.getAttribute('data-src-id'));
+        openNoteImageViewer(url, 'Image');
+      };
+    });
+    listEl.querySelectorAll('.sn-img-exp').forEach((box) => {
+      box.addEventListener('input', () => {
+        const i = Number(box.dataset.i);
+        if (summaryImages[i]) summaryImages[i].explanation = box.value;
+      });
+    });
+    listEl.querySelectorAll('.sn-img-del').forEach((btn) => {
+      btn.onclick = async () => {
+        const i = Number(btn.dataset.i);
+        const removed = summaryImages.splice(i, 1)[0];
+        if (removed && removed.id) {
+          try { await storage.deleteNoteImage(removed.id); } catch (_) {}
+          try { revokeNoteImageUrl(removed.id); } catch (_) {}
+        }
+        await paintSummaryImages();
+      };
+    });
+  }
+  const imgFile = $('#sn-img-file', overlay);
+  if (imgFile) {
+    imgFile.onchange = async () => {
+      const file = imgFile.files && imgFile.files[0];
+      imgFile.value = '';
+      if (!file) return;
+      if (!String(file.type || '').startsWith('image/')) {
+        alert('Please choose an image.');
+        return;
+      }
+      try {
+        const rec = await storage.saveNoteImage(file);
+        summaryImages.push({ id: rec.id, explanation: '' });
+        await paintSummaryImages();
+      } catch (_) {
+        alert('Could not save that image.');
+      }
+    };
+  }
+  paintSummaryImages();
   function paintAnswers() {
     const k = currentKind();
     const title = ($('#sn-title', overlay).value || '').trim();
@@ -5781,6 +7983,39 @@ function openSummaryNoteEditor(existing) {
   }
   $('#sn-title', overlay).oninput = () => refreshSummaryLabels(overlay);
   paintAnswers();
+  function persistSnDraft() {
+    const title = ($('#sn-title', overlay).value || '').trim();
+    const answers = Array.from(overlay.querySelectorAll('textarea.sn-answer')).map(el => el.value || '');
+    const legacyEl = $('#sn-legacy', overlay);
+    saveSnDraft(snId, { title, answers, legacyText: legacyEl ? (legacyEl.value || '') : legacyText });
+  }
+  const disposeSnDraft = wireDraftListeners(
+    [$('#sn-title', overlay), $('#sn-legacy', overlay)].concat(Array.from(overlay.querySelectorAll('textarea.sn-answer'))),
+    persistSnDraft,
+    overlay
+  ) || (() => {});
+  function sealSnDraft(clearDraft) {
+    if (!clearDraft) persistSnDraft();
+    disposeSnDraft();
+    if (clearDraft) clearSnDraft(snId);
+  }
+  $('#sn-cancel', overlay).onclick = () => {
+    sealSnDraft(false);
+    leaveSummaryEditor(false);
+  };
+  function rememberSummaryCursor(el) {
+    if (!el || !el.classList || !el.classList.contains('sn-answer')) return;
+    const boxes = Array.from(overlay.querySelectorAll('textarea.sn-answer'));
+    overlay._summaryCursor = {
+      box: boxes.indexOf(el),
+      start: el.selectionStart || 0,
+      end: el.selectionEnd || 0,
+      scroll: el.scrollTop || 0
+    };
+  }
+  overlay.addEventListener('focusin', (ev) => rememberSummaryCursor(ev.target));
+  overlay.addEventListener('keyup', (ev) => rememberSummaryCursor(ev.target));
+  overlay.addEventListener('pointerup', (ev) => rememberSummaryCursor(ev.target));
   function liveChapterPage() {
     const title = ($('#sn-title', overlay).value || '').trim() || chapterSummaryTitle() || 'Chapter summary';
     const answers = readSummaryAnswerBoxes(overlay, SUMMARY_CHAPTER_QS.length);
@@ -5805,6 +8040,10 @@ function openSummaryNoteEditor(existing) {
     const text = String(keptLegacy || '').trim()
       ? (String(keptLegacy).replace(/\s+$/g, '') + '\n\n' + joined)
       : joined;
+    const chapterImages = (summaryImages || []).map((im) => ({
+      id: String(im.id || ''),
+      explanation: String(im.explanation || '')
+    })).filter((im) => im.id);
     return storage.saveSummaryNote({
       id: existing && existing.id,
       kind: picked,
@@ -5813,9 +8052,77 @@ function openSummaryNoteEditor(existing) {
       answers,
       legacyText: keptLegacy,
       text,
-      createdAt: existing && existing.createdAt
+      createdAt: existing && existing.createdAt,
+      chapterImages
     });
   }
+  const verseNotesBtn = $('#sn-verse-notes', overlay);
+  if (verseNotesBtn) {
+    verseNotesBtn.addEventListener('pointerdown', () => {
+      verseNotesBtn._place = captureSummaryPlace(overlay);
+    }, true);
+    verseNotesBtn.onclick = async () => {
+      const place = verseNotesBtn._place || captureSummaryPlace(overlay);
+      let saved = null;
+      try { saved = await readSummaryFields(); }
+      catch (_) { alert('Could not save the summary note.'); return; }
+      const title = (saved && saved.title) || ($('#sn-title', overlay).value || '').trim();
+      if (!title) {
+        showAppStatus('Add a chapter title first.', 'fail');
+        return;
+      }
+      const same = summaryHop && String(summaryHop.title || '').toLowerCase() === title.toLowerCase();
+      const priorNotes = same ? summaryHop.notesPlace : null;
+      const versePlace = same ? summaryHop.versePlace : null;
+      summaryHop = {
+        title,
+        from: versePlace && versePlace.key ? 'verse' : 'summary',
+        summaryPlace: place,
+        notesPlace: priorNotes,
+        versePlace,
+        listReturn: null,
+        summaryId: saved && saved.id
+      };
+      closeOverlay(overlay);
+      if (versePlace && versePlace.key) {
+        const parsed = bible.parseKey(versePlace.key);
+        if (parsed && parsed.bookId) {
+          await renderChapter(parsed.bookId, parsed.chapter, { scrollToKey: versePlace.key });
+          return;
+        }
+      }
+      await openNotesList({
+        filter: title,
+        reading: true,
+        focusId: priorNotes && priorNotes.focusId,
+        focusKey: priorNotes && priorNotes.focusKey,
+        scrollTop: priorNotes ? priorNotes.scrollTop : undefined
+      });
+    };
+  }
+  const backNotes = $('#sn-back-notes', overlay);
+  if (backNotes) backNotes.onclick = async () => {
+    const place = captureSummaryPlace(overlay);
+    let saved = null;
+    try { saved = await readSummaryFields(); }
+    catch (_) { alert('Could not save the summary note.'); return; }
+    const title = (saved && saved.title) || (summaryHop && summaryHop.title) || '';
+    const fromVerse = summaryHop && summaryHop.from === 'verse' && summaryHop.versePlace && summaryHop.versePlace.key;
+    const versePlace = fromVerse ? summaryHop.versePlace : null;
+    const notesPlace = summaryHop && summaryHop.notesPlace;
+    summaryHop = {
+      title,
+      from: fromVerse ? 'verse' : 'list',
+      versePlace,
+      notesPlace: notesPlace || null,
+      summaryPlace: place,
+      summaryId: saved && saved.id
+    };
+    closeOverlay(overlay);
+    if (versePlace) await openNote(versePlace.key, versePlace);
+    else if (notesPlace) await openNotesList(notesPlace);
+    else openNotesList();
+  };
   const minBtn = $('#sn-min', overlay);
   minBtn.addEventListener('pointerdown', () => {
     minBtn._place = captureSummaryPlace(overlay);
@@ -5834,12 +8141,12 @@ function openSummaryNoteEditor(existing) {
   $('#sn-save', overlay).onclick = async () => {
     try {
       await readSummaryFields();
+      sealSnDraft(true);
       if (minimizedSummary && existing && minimizedSummary.id === existing.id) {
         minimizedSummary = null;
         updateSummaryChip();
       }
-      close();
-      openSummaryNotesList();
+      leaveSummaryEditor(true);
     } catch (_) {
       alert('Could not save the summary note.');
     }
@@ -5849,14 +8156,15 @@ function openSummaryNoteEditor(existing) {
     del.onclick = async () => {
       if (!confirm('Delete this summary note?')) return;
       try { await storage.deleteSummaryNote(existing.id); } catch (_) {}
-      close();
-      openSummaryNotesList();
+      sealSnDraft(true);
+      leaveSummaryEditor(true);
     };
   }
   setTimeout(() => {
     if (existing && existing._place) {
       restoreSummaryPlace(overlay, existing._place);
       setTimeout(() => restoreSummaryPlace(overlay, existing._place), 90);
+      setTimeout(() => restoreSummaryPlace(overlay, existing._place), 280);
       return;
     }
     const first = overlay.querySelector('textarea.sn-answer');
@@ -5927,7 +8235,7 @@ async function openBookSummary(existing) {
   let found = (existing && existing.id)
     ? (list.find((n) => n && n.id === existing.id) || existing)
     : list.find((n) => n && n.kind === 'book' && summaryBookMatch(n.title) && summaryBookMatch(n.title).meta.id === book.id);
-  if (found && existing && existing._place) found = Object.assign({}, found, { _place: existing._place });
+  if (found && existing && (existing._place || existing._readReturn)) found = Object.assign({}, found, { _place: existing._place, _readReturn: existing._readReturn });
   if (found && minimizedSummary && minimizedSummary.id === found.id && !(existing && existing._place)) {
     reopenMinimizedSummary();
     return;
@@ -5996,8 +8304,14 @@ function openBookSummaryEditor(book, existing, allNotes) {
     </div>
   `);
   const close = () => closeOverlay(overlay);
-  $('.close', overlay).onclick = close;
-  $('#sn-cancel', overlay).onclick = close;
+  function leaveBookEditor(reopenList) {
+    const back = existing && existing._readReturn;
+    closeOverlay(overlay);
+    if (back) openSummaryNotesList(back);
+    else if (reopenList) openSummaryNotesList();
+  }
+  $('.close', overlay).onclick = () => leaveBookEditor(false);
+  $('#sn-cancel', overlay).onclick = () => leaveBookEditor(false);
   function paintKey() {
     const el = $('#bs-key', overlay);
     if (!el) return;
@@ -6088,8 +8402,7 @@ function openBookSummaryEditor(book, existing, allNotes) {
         minimizedSummary = null;
         updateSummaryChip();
       }
-      close();
-      openSummaryNotesList();
+      leaveBookEditor(true);
     } catch (_) {
       alert('Could not save the book summary.');
     }
@@ -6099,8 +8412,7 @@ function openBookSummaryEditor(book, existing, allNotes) {
     del.onclick = async () => {
       if (!confirm('Delete this book summary?')) return;
       try { await storage.deleteSummaryNote(existing.id); } catch (_) {}
-      close();
-      openSummaryNotesList();
+      leaveBookEditor(true);
     };
   }
   setTimeout(() => {
@@ -6114,7 +8426,7 @@ function openBookSummaryEditor(book, existing, allNotes) {
   }, 60);
 }
 
-async function openSummaryNotesList() {
+async function openSummaryNotesList(resume) {
   let list = [];
   try { list = await storage.getAllSummaryNotes(); } catch (_) { list = []; }
   list.sort(compareSummaryNotes);
@@ -6130,15 +8442,29 @@ async function openSummaryNotesList() {
         Chapter notes lock the four questions, each with its own answer box. Book summary is Menu → Book summary. No length limit. Saved on this device until you delete them.
       </p>
       <input id="sn-filter" class="search-box" type="search" placeholder="Filter title or note" autocomplete="off" style="margin:0.2rem 0 0.4rem">
-      <button type="button" id="sn-new" style="width:100%;margin-bottom:0.7rem;min-height:52px;background:var(--accent);color:#111;font-weight:600">New summary note</button>
+      <p id="sn-hint" style="color:var(--text-dim);font-size:0.92em;margin:0.2rem 0 0.55rem">
+        Read, Copy, and Print use the notes on screen, in order, with a blank line between notes.
+        Edit this note opens that summary. Save or Cancel returns here.
+      </p>
+      <button type="button" id="sn-read" style="width:100%;min-height:52px">Read these notes</button>
+      <button type="button" id="sn-print-shown" style="width:100%;margin-top:0.45rem;min-height:52px">Print these notes</button>
+      <button type="button" id="sn-copy-shown" style="width:100%;margin-top:0.45rem;min-height:52px">Copy these notes</button>
+      <button type="button" id="sn-new" style="width:100%;margin:0.45rem 0 0.7rem;min-height:52px;background:var(--accent);color:#111;font-weight:600">New summary note</button>
       <div id="sn-list"></div>
     </div>
   `);
   $('.search-close', overlay).onclick = () => closeOverlay(overlay);
-  $('#sn-new', overlay).onclick = () => {
+  $('#sn-new', overlay).onclick = async () => {
     closeOverlay(overlay);
     const title = chapterSummaryTitle();
-    openSummaryNoteEditor(title ? { kind: 'chapter', title, text: '' } : null);
+    if (!title) {
+      openSummaryNoteEditor(null);
+      return;
+    }
+    let list = [];
+    try { list = await storage.getAllSummaryNotes(); } catch (_) { list = []; }
+    const found = earliestSummaryNote(list, title);
+    openSummaryNoteEditor(found || { kind: 'chapter', title, text: '' });
   };
   const el = $('#sn-list', overlay);
   const filterBox = $('#sn-filter', overlay);
@@ -6152,13 +8478,19 @@ async function openSummaryNotesList() {
 
   function matches(note, q) {
     if (!q) return true;
-    const hay = ((note.title || '') + ' ' + (note.text || '') + ' ' + (note.kind || '')).toLowerCase();
+    const hay = ((note.title || '') + ' ' + summaryNoteBody(note) + ' ' + (note.kind || '')).toLowerCase();
     return hay.includes(q);
   }
 
-  function renderList() {
+  function shownNotes() {
     const q = ((filterBox && filterBox.value) || '').trim().toLowerCase();
-    const shown = list.filter(n => matches(n, q));
+    return list.filter(n => matches(n, q));
+  }
+
+  let reading = false;
+
+  function renderList() {
+    const shown = shownNotes();
     if (!list.length) {
       el.innerHTML = '<p style="color:var(--text-dim)">None yet. A chapter note uses the four questions. The book note is written when those are done.</p>';
       return;
@@ -6167,6 +8499,54 @@ async function openSummaryNotesList() {
       el.innerHTML = '<p style="color:var(--text-dim)">No summary matches</p><button type="button" id="sn-filter-clear">Clear</button>';
       const clr = $('#sn-filter-clear', overlay);
       if (clr) clr.onclick = () => { filterBox.value = ''; renderList(); };
+      return;
+    }
+    if (reading) {
+      el.innerHTML = notesReadingHtml(shown.map((n) => ({
+        heading: String(n && n.title || 'Untitled summary').trim() || 'Untitled summary',
+        body: summaryNoteBody(n),
+        focusId: n.id,
+        extra: `<button type="button" class="sn-read-edit" data-id="${attrEsc(n.id)}">Edit this note</button>`
+          + (n.kind === 'book' ? '' : `<button type="button" class="sn-read-verses" data-id="${attrEsc(n.id)}">Verse notes</button>`)
+      })));
+      $$('.sn-read-verses', overlay).forEach((btn) => {
+        btn.onclick = () => {
+          const rec = list.find((n) => n.id === btn.getAttribute('data-id'));
+          if (!rec) return;
+          const title = String(rec.title || '').trim();
+          if (!title) return;
+          summaryHop = {
+            title,
+            from: 'summary-list',
+            summaryPlace: null,
+            notesPlace: null,
+            versePlace: null,
+            summaryId: rec.id,
+            listReturn: {
+              reading: true,
+              filter: (filterBox && filterBox.value) || '',
+              focusId: rec.id
+            }
+          };
+          closeOverlay(overlay);
+          openNotesList({ filter: title, reading: true });
+        };
+      });
+      $$('.sn-read-edit', overlay).forEach((btn) => {
+        btn.onclick = () => {
+          const rec = list.find((n) => n.id === btn.getAttribute('data-id'));
+          if (!rec) return;
+          const back = {
+            reading: true,
+            filter: (filterBox && filterBox.value) || '',
+            focusId: rec.id
+          };
+          closeOverlay(overlay);
+          const next = Object.assign({}, rec, { _readReturn: back });
+          if (rec.kind === 'book') openBookSummary(next);
+          else openSummaryNoteEditor(next);
+        };
+      });
       return;
     }
     el.innerHTML = shown.map(n => `
@@ -6186,33 +8566,552 @@ async function openSummaryNotesList() {
     });
   }
 
+  function summaryTitle(shown) {
+    if (shown.length === 1) return String(shown[0].title || 'Summary notes').trim() || 'Summary notes';
+    const q = ((filterBox && filterBox.value) || '').trim();
+    return q || 'Summary notes';
+  }
+
+  async function copyShown() {
+    const shown = shownNotes();
+    if (!shown.length) {
+      showAppStatus('No notes to copy.', 'fail');
+      return;
+    }
+    const ok = await copyText(notesReadingPlain(summaryNoteBlocks(shown)));
+    showAppStatus(ok ? ('Copied ' + shown.length + (shown.length === 1 ? ' note.' : ' notes.')) : 'Could not copy.', ok ? 'ok' : 'fail');
+  }
+
+  function printShown() {
+    const shown = shownNotes();
+    if (!shown.length) {
+      showAppStatus('No notes to print.', 'fail');
+      return;
+    }
+    printStudyPage({
+      title: summaryTitle(shown),
+      kind: 'Summary notes',
+      blocks: summaryNoteBlocks(shown)
+    });
+  }
+
+  const readBtn = $('#sn-read', overlay);
+  const hint = $('#sn-hint', overlay);
+  if (readBtn) readBtn.onclick = () => {
+    reading = !reading;
+    readBtn.textContent = reading ? 'Back to list' : 'Read these notes';
+    if (hint) {
+      hint.textContent = reading
+        ? 'Reading the notes on screen, in order. A blank line separates each note. Edit this note opens that summary. Save or Cancel returns here.'
+        : 'Read, Copy, and Print use the notes on screen, in order, with a blank line between notes. Edit this note opens that summary. Save or Cancel returns here.';
+    }
+    renderList();
+  };
+  const printBtn = $('#sn-print-shown', overlay);
+  const copyBtn = $('#sn-copy-shown', overlay);
+  if (printBtn) printBtn.onclick = printShown;
+  if (copyBtn) copyBtn.onclick = copyShown;
   if (filterBox) filterBox.oninput = renderList;
+  if (resume && resume.filter && filterBox) filterBox.value = resume.filter;
+  if (resume && resume.reading) {
+    reading = true;
+    if (readBtn) readBtn.textContent = 'Back to list';
+    if (hint) hint.textContent = 'Reading the notes on screen, in order. A blank line separates each note. Edit this note opens that summary. Save or Cancel returns here.';
+  }
   renderList();
+  if (resume && resume.focusId) {
+    setTimeout(() => scrollPanelToFocus(overlay, resume.focusId), 40);
+    setTimeout(() => scrollPanelToFocus(overlay, resume.focusId), 200);
+  }
 }
 
 // ---------- General notes (titled, not tied to a verse) ----------
+const GN_REF_ORDER = [1, 0, 2, 3]; // before, key, after, unresolved
+const GN_REF_TITLES = [
+  'What happened before the key?',
+  'What is the key verse in this chapter?',
+  'What happened after the key?',
+  'What is still unresolved?'
+];
+
+function cleanNoteSpacing(text) {
+  return String(text || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/^\s+|\s+$/g, '');
+}
+
+function startsWithVerseMarker(text) {
+  const t = String(text || '').trim();
+  if (!t) return true;
+  const re = /^(?:(?:v|vv|verse|verses)\.?\s*\d+(?:\s*[-–to]+\s*\d+)?|\d{1,3}[:.]\d+(?:\s*[-–to]+\s*\d+)?)\b/i;
+  return re.test(t);
+}
+
+function renderRefNotes(cleaned) {
+  const paras = String(cleaned || '').split(/\n\n+/).map(p => p.trim()).filter(Boolean);
+  if (!paras.length) return '<p class="gn-ref-empty">Empty</p>';
+  return paras.map(p => {
+    const flag = !startsWithVerseMarker(p);
+    const warn = flag
+      ? '<span class="gn-warn" title="Missing verse marker at start of this note" aria-label="Missing verse marker">⚠</span> '
+      : '';
+    return '<div class="gn-ref-note">' + warn + escapeHtml(p).replace(/\n/g, '<br>') + '</div>';
+  }).join('');
+}
+
+async function loadChapterSummaryFor(bookId, chapter) {
+  const book = books.find(b => b.id === bookId);
+  if (!book || chapter == null) return null;
+  const title = book.name + ' ' + chapter;
+  let list = [];
+  try { list = await storage.getAllSummaryNotes(); } catch (_) { list = []; }
+  const found = (list || []).find((n) => n && n.kind !== 'book' && String(n.title || '').trim().toLowerCase() === title.toLowerCase());
+  const answers = found && Array.isArray(found.answers) ? found.answers.slice(0, 4) : ['', '', '', ''];
+  while (answers.length < 4) answers.push('');
+  return {
+    title,
+    answers,
+    id: found ? found.id : null,
+    createdAt: found ? found.createdAt : null,
+    legacyText: found ? (found.legacyText || '') : '',
+    chapterImages: found ? (found.chapterImages || []) : [],
+    bookId,
+    chapter
+  };
+}
+
+async function loadCurrentChapterSummary() {
+  if (!currentBookId || currentChapter == null) return null;
+  return loadChapterSummaryFor(currentBookId, currentChapter);
+}
+
 function openGeneralNoteEditor(existing) {
   const isNew = !existing || !existing.id;
+  const isResume = !!(existing && !existing.id);
+  const gnId = existing && existing.id ? existing.id : null;
+  const storedDraft = loadGnDraft(gnId);
+  const storedHasText = !!(storedDraft && (String(storedDraft.title || '').trim() || String(storedDraft.text || '').trim()));
+  // A fresh New note must start empty. The shared "new" draft is leftover from an
+  // earlier note and must not be loaded into this one. Resume from Chapter study
+  // still carries the note the user was writing.
+  if (isNew && !isResume && storedHasText) clearGnDraft(null);
+  const gnDraft = (isNew && !isResume) ? null : storedDraft;
+  const gnTitle = (gnDraft && gnDraft.title) ? gnDraft.title : (existing && existing.title ? existing.title : '');
+  const gnText = (gnDraft && typeof gnDraft.text === 'string') ? gnDraft.text : (existing && existing.text ? existing.text : '');
+  const gnDraftNote = (!isNew && gnDraft && (String(gnDraft.title || '').trim() || String(gnDraft.text || '').trim()))
+    ? '<p class="theme-note" style="margin:0 0 0.4rem">Restored unsaved edits for this note.</p>'
+    : '';
   const overlay = showOverlay(`
-    <div class="panel">
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.6rem">
+    <div class="panel gn-split-panel">
+      <div class="gn-header" style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.6rem">
         <h2 style="margin:0;border:none;padding:0">${isNew ? 'New general note' : 'Edit general note'}</h2>
         <button type="button" class="close" style="float:none;min-width:52px;min-height:52px;font-size:1.5rem">×</button>
       </div>
-      <label style="display:block;font-size:0.9em;color:var(--text-dim);margin-bottom:0.3rem">Title</label>
-      <input type="text" id="gn-title" class="search-box" placeholder="Name this note" value="${escapeHtml(existing && existing.title ? existing.title : '')}" autocomplete="off" style="margin-bottom:0.7rem">
-      <label style="display:block;font-size:0.9em;color:var(--text-dim);margin-bottom:0.3rem">Note</label>
-      <textarea class="note-input" id="gn-text" placeholder="Your notes stay on this device only…">${escapeHtml(existing && existing.text ? existing.text : '')}</textarea>
-      ${noteImagesMarkup()}
-      <button type="button" id="gn-save" style="width:100%;margin-top:1rem;min-height:52px;background:var(--accent);color:#111;font-weight:600">Save</button>
-      <button type="button" id="gn-print" style="width:100%;margin-top:0.45rem;min-height:52px">Print</button>
-      <button type="button" id="gn-copy" style="width:100%;margin-top:0.45rem;min-height:52px">Copy</button>
-      ${isNew ? '' : '<button type="button" id="gn-delete" style="width:100%;margin-top:0.45rem;min-height:48px;color:var(--danger)">Delete note</button>'}
-      <button type="button" id="gn-cancel" style="width:100%;margin-top:0.45rem;min-height:48px">Cancel</button>
+      <div class="gn-body">
+        <div class="gn-ref" id="gn-ref">
+          <button type="button" id="gn-toggle-ref" class="gn-toggle-ref">Show reference</button>
+          <div class="gn-ref-controls" id="gn-ref-controls" style="display:flex;flex-wrap:wrap;gap:0.4rem;margin:0.4rem 0 0.5rem;align-items:center">
+            <span id="gn-ref-label" style="font-weight:700;font-size:0.95em">…</span>
+            <button type="button" id="gn-ref-pick" style="min-height:40px;padding:0.3rem 0.7rem;border-radius:8px">Change</button>
+            <button type="button" id="gn-ref-jump" style="min-height:40px;padding:0.3rem 0.7rem;border-radius:8px">Open in main</button>
+            <button type="button" id="gn-ref-back" hidden style="min-height:40px;padding:0.3rem 0.7rem;border-radius:8px">Back</button>
+          </div>
+          <div class="gn-ref-tabs" id="gn-ref-tabs">
+            <button type="button" class="gn-ref-tab gn-tab-on" data-view="summary">Chapter summary</button>
+            <button type="button" class="gn-ref-tab" data-view="verses">Verses</button>
+            <button type="button" class="gn-ref-tab" data-view="notes">Verse notes</button>
+          </div>
+          <div id="gn-ref-content" class="gn-ref-content">
+            <p class="gn-ref-loading">Loading chapter notes…</p>
+          </div>
+        </div>
+        <div class="gn-editor">
+          ${gnDraftNote}
+          <label style="display:block;font-size:0.9em;color:var(--text-dim);margin-bottom:0.3rem">Title</label>
+          <input type="text" id="gn-title" class="search-box" placeholder="Name this note" value="${escapeHtml(gnTitle)}" autocomplete="off" style="margin-bottom:0.7rem">
+          <label style="display:block;font-size:0.9em;color:var(--text-dim);margin-bottom:0.3rem">Note</label>
+          <textarea class="note-input" id="gn-text" placeholder="Your notes stay on this device only…" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">${escapeHtml(gnText)}</textarea>
+          ${noteImagesMarkup()}
+          <button type="button" id="gn-save" style="width:100%;margin-top:1rem;min-height:52px;background:var(--accent);color:#111;font-weight:600">Save</button>
+          <button type="button" id="gn-print" style="width:100%;margin-top:0.45rem;min-height:52px">Print</button>
+          <button type="button" id="gn-copy" style="width:100%;margin-top:0.45rem;min-height:52px">Copy</button>
+          ${isNew ? '' : '<button type="button" id="gn-delete" style="width:100%;margin-top:0.45rem;min-height:48px;color:var(--danger)">Delete note</button>'}
+          <button type="button" id="gn-cancel" style="width:100%;margin-top:0.45rem;min-height:48px">Cancel</button>
+        </div>
+      </div>
     </div>
   `);
   const gnImgs = mountNoteImages(overlay, existing && existing.imageIds);
   const close = () => closeOverlay(overlay);
+  let sealGeneralNoteDraft = () => {};
+
+  // Chapter study / Research buttons next to Add image
+  (function addChapterTools() {
+    const addLabel = overlay.querySelector('.note-add-image');
+    if (!addLabel || !addLabel.parentNode) return;
+    const row = document.createElement('div');
+    row.className = 'note-tools-row';
+    row.style.display = 'flex';
+    row.style.flexWrap = 'wrap';
+    row.style.gap = '0.5rem';
+    row.style.alignItems = 'center';
+    row.style.marginTop = '0.35rem';
+    addLabel.parentNode.insertBefore(row, addLabel);
+    row.appendChild(addLabel);
+
+    function captureDraft() {
+      return {
+        id: existing && existing.id,
+        title: ($('#gn-title', overlay).value || '').trim(),
+        text: $('#gn-text', overlay).value || '',
+        imageIds: gnImgs.getIds(),
+        createdAt: existing && existing.createdAt
+      };
+    }
+
+    function goChapterStudy() {
+      if (!currentBookId || !currentChapter) {
+        showAppStatus('Open a chapter first.', 'fail');
+        return;
+      }
+      resumeGeneralNote = captureDraft();
+      sealGeneralNoteDraft(false);
+      close();
+      openChapterStudy();
+    }
+
+    function goResearch() {
+      if (!currentBookId || !currentChapter) {
+        showAppStatus('Open a chapter first.', 'fail');
+        return;
+      }
+      resumeGeneralNote = captureDraft();
+      sealGeneralNoteDraft(false);
+      close();
+      openResearch();
+    }
+
+    const csBtn = document.createElement('button');
+    csBtn.type = 'button';
+    csBtn.textContent = 'Chapter study';
+    csBtn.title = 'Chapter study for the open chapter';
+    csBtn.style.minHeight = '48px';
+    csBtn.style.padding = '0.4rem 0.9rem';
+    csBtn.style.borderRadius = '8px';
+    csBtn.onclick = goChapterStudy;
+    row.appendChild(csBtn);
+
+    const resBtn = document.createElement('button');
+    resBtn.type = 'button';
+    resBtn.textContent = 'Research';
+    resBtn.title = 'Research for the open chapter';
+    resBtn.style.minHeight = '48px';
+    resBtn.style.padding = '0.4rem 0.9rem';
+    resBtn.style.borderRadius = '8px';
+    resBtn.onclick = goResearch;
+    row.appendChild(resBtn);
+  })();
+
+  let refData = null;
+  let leftView = 'summary';
+  let refBookId = null;
+  let refChapter = null;
+  const refStack = []; // previous {bookId, chapter} for in-pane Back
+  const refContent = overlay.querySelector('#gn-ref-content');
+  const toggleBtn = overlay.querySelector('#gn-toggle-ref');
+  const refPane = overlay.querySelector('#gn-ref');
+  const tabBtns = overlay.querySelectorAll('.gn-ref-tab');
+  const refLabel = overlay.querySelector('#gn-ref-label');
+  const pickBtn = overlay.querySelector('#gn-ref-pick');
+  const jumpBtn = overlay.querySelector('#gn-ref-jump');
+  const backBtn = overlay.querySelector('#gn-ref-back');
+
+  function refLabelText() {
+    if (!refBookId || refChapter == null) return 'No chapter';
+    const book = books.find(b => b.id === refBookId);
+    return (book ? book.name : refBookId) + ' ' + refChapter;
+  }
+
+  function updateRefChrome() {
+    if (refLabel) refLabel.textContent = refLabelText();
+    if (backBtn) backBtn.hidden = !refStack.length;
+  }
+
+  async function setRefChapter(bookId, chapter, pushPrev) {
+    if (!bookId || chapter == null) return;
+    if (pushPrev && refBookId && (refBookId !== bookId || Number(refChapter) !== Number(chapter))) {
+      refStack.push({ bookId: refBookId, chapter: refChapter });
+    }
+    refBookId = bookId;
+    refChapter = Number(chapter);
+    updateRefChrome();
+    try {
+      refData = await loadChapterSummaryFor(refBookId, refChapter);
+    } catch (_) {
+      refData = null;
+    }
+    setLeftView(leftView);
+  }
+
+  function setLeftView(view) {
+    leftView = view || 'summary';
+    tabBtns.forEach(btn => {
+      btn.classList.toggle('gn-tab-on', btn.dataset.view === leftView);
+    });
+    if (leftView === 'summary') paintRef();
+    else if (leftView === 'verses') paintVerses();
+    else if (leftView === 'notes') paintVerseNotes();
+  }
+
+  if (toggleBtn && refPane) {
+    toggleBtn.onclick = () => {
+      const open = refPane.classList.toggle('gn-ref-open');
+      toggleBtn.textContent = open ? 'Hide reference' : 'Show reference';
+    };
+  }
+
+  tabBtns.forEach(btn => {
+    btn.onclick = () => setLeftView(btn.dataset.view);
+  });
+
+  async function paintVerses() {
+    if (!refContent) return;
+    const book = books.find(b => b.id === refBookId);
+    if (!book || refChapter == null) {
+      refContent.innerHTML = '<p class="gn-ref-empty">No chapter selected.</p>';
+      return;
+    }
+    const ch = (book.chapters || []).find(c => Number(c.number) === Number(refChapter));
+    const verses = ch && ch.verses ? ch.verses : [];
+    if (!verses.length) {
+      refContent.innerHTML = '<p class="gn-ref-empty">No verses in this chapter.</p>';
+      return;
+    }
+    const html = verses.map(v =>
+      '<div class="gn-verse-item"><span class="gn-verse-num">' + escapeHtml(String(v.number)) + '</span>' +
+      escapeHtml(v.text || '') + '</div>'
+    ).join('');
+    refContent.innerHTML = html;
+  }
+
+  async function paintVerseNotes() {
+    if (!refContent) return;
+    const book = books.find(b => b.id === refBookId);
+    if (!book || refChapter == null) {
+      refContent.innerHTML = '<p class="gn-ref-empty">No chapter selected.</p>';
+      return;
+    }
+    let notes = [];
+    let shared = [];
+    try {
+      notes = await storage.getAllNotes() || [];
+      shared = await storage.getAllSharedNotes() || [];
+    } catch (_) {}
+    const ch = (book.chapters || []).find(c => Number(c.number) === Number(refChapter));
+    const verses = ch && ch.verses ? ch.verses : [];
+    const items = [];
+    const usedShared = new Set();
+    for (const v of verses) {
+      const key = bible.verseKey(book.id, refChapter, v.number);
+      const priv = notes.find(n => n && n.key === key);
+      if (priv && String(priv.text || '').trim()) {
+        const ref = book.name + ' ' + refChapter + ':' + v.number;
+        items.push({ ref, text: priv.text });
+      }
+      const sh = shared.find(n => n && Array.isArray(n.verseKeys) && n.verseKeys.includes(key));
+      if (sh && sh.id && !usedShared.has(sh.id) && String(sh.text || '').trim()) {
+        usedShared.add(sh.id);
+        const refs = (sh.verseKeys || []).map(k => {
+          const p = bible.parseKey(k);
+          const meta = bible.CANONICAL_BOOKS.find(b => b.id === p.bookId);
+          return (meta ? meta.name : p.bookId) + ' ' + p.chapter + ':' + p.verse;
+        }).join(', ');
+        items.push({ ref: 'Shared — ' + refs, text: sh.text });
+      }
+    }
+    if (!items.length) {
+      refContent.innerHTML = '<p class="gn-ref-empty">No verse notes for this chapter.</p>';
+      return;
+    }
+    const html = items.map(it =>
+      '<div class="gn-note-item"><div class="gn-note-ref">' + escapeHtml(it.ref) + '</div>' +
+      '<div class="gn-note-text">' + escapeHtml(it.text).replace(/\n/g, '<br>') + '</div></div>'
+    ).join('');
+    refContent.innerHTML = html;
+  }
+
+  function paintRef() {
+    if (!refContent) return;
+    if (!refData) {
+      refContent.innerHTML = '<p class="gn-ref-empty">No chapter selected.</p>';
+      return;
+    }
+    if (!refData.id && refData.answers.every(a => !String(a || '').trim())) {
+      refContent.innerHTML = '<p class="gn-ref-empty">No chapter summary yet for this chapter.</p>';
+      return;
+    }
+    const parts = GN_REF_ORDER.map((srcIdx, displayIdx) => {
+      const title = GN_REF_TITLES[displayIdx];
+      const raw = refData.answers[srcIdx] || '';
+      const cleaned = cleanNoteSpacing(raw);
+      const body = renderRefNotes(cleaned);
+      return `
+        <section class="gn-ref-section" data-src="${srcIdx}">
+          <div class="gn-ref-head">
+            <h3>${escapeHtml(title)}</h3>
+            <button type="button" class="gn-ref-edit" data-src="${srcIdx}">Edit</button>
+          </div>
+          <div class="gn-ref-body" data-src="${srcIdx}">${body}</div>
+        </section>`;
+    });
+    refContent.innerHTML = parts.join('');
+    refContent.querySelectorAll('.gn-ref-edit').forEach(btn => {
+      btn.onclick = () => startEditSection(Number(btn.dataset.src));
+    });
+  }
+
+  function startEditSection(srcIdx) {
+    if (!refData || !refContent) return;
+    const body = refContent.querySelector(`.gn-ref-body[data-src="${srcIdx}"]`);
+    if (!body) return;
+    const current = refData.answers[srcIdx] || '';
+    body.innerHTML = `
+      <textarea class="gn-ref-editbox" data-src="${srcIdx}" rows="8">${escapeHtml(current)}</textarea>
+      <div style="display:flex;gap:0.4rem;margin-top:0.4rem">
+        <button type="button" class="gn-ref-save" data-src="${srcIdx}" style="flex:1;min-height:44px;background:var(--accent);color:#111;font-weight:600">Save to chapter summary</button>
+        <button type="button" class="gn-ref-cancel-edit" data-src="${srcIdx}" style="flex:1;min-height:44px">Cancel</button>
+      </div>`;
+    const box = body.querySelector('textarea');
+    if (box) box.focus();
+    body.querySelector('.gn-ref-save').onclick = () => saveSection(srcIdx, box.value);
+    body.querySelector('.gn-ref-cancel-edit').onclick = paintRef;
+  }
+
+  async function saveSection(srcIdx, newText) {
+    if (!refData) return;
+    const answers = refData.answers.slice();
+    answers[srcIdx] = newText;
+    const title = refData.title;
+    const ref = summaryRefFromTitle(title, 'chapter');
+    const lines = summaryQuestionLines('chapter', ref);
+    const joined = joinSummaryText(lines, answers);
+    const text = String(refData.legacyText || '').trim()
+      ? (String(refData.legacyText).replace(/\s+$/g, '') + '\n\n' + joined)
+      : joined;
+    try {
+      const saved = await storage.saveSummaryNote({
+        id: refData.id,
+        kind: 'chapter',
+        title,
+        ref,
+        answers,
+        legacyText: refData.legacyText || '',
+        text,
+        createdAt: refData.createdAt,
+        chapterImages: refData.chapterImages || []
+      });
+      refData.answers = answers;
+      if (saved && saved.id) refData.id = saved.id;
+      if (saved && saved.createdAt) refData.createdAt = saved.createdAt;
+      paintRef();
+      showAppStatus('Section saved to chapter summary.', 'ok');
+    } catch (_) {
+      alert('Could not save that section.');
+    }
+  }
+
+  function openRefPicker() {
+    const currentLabel = refLabelText();
+    const picker = showOverlay(`
+      <div class="panel" style="max-width:420px">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.6rem">
+          <h2 style="margin:0;border:none;padding:0">Reference chapter</h2>
+          <button type="button" class="close" style="float:none;min-width:52px;min-height:52px;font-size:1.5rem">×</button>
+        </div>
+        <p style="color:var(--text-dim);font-size:0.92em;margin:0 0 0.6rem">Currently: ${escapeHtml(currentLabel)}</p>
+        <input type="text" id="gn-ref-pick-input" class="search-box" placeholder="e.g. Psalms 91 or Ps 91" autocomplete="off" style="margin-bottom:0.7rem">
+        <button type="button" id="gn-ref-pick-ok" style="width:100%;min-height:48px;background:var(--accent);color:#111;font-weight:600">Use this chapter</button>
+        <button type="button" id="gn-ref-pick-cancel" style="width:100%;margin-top:0.45rem;min-height:48px">Cancel</button>
+      </div>
+    `);
+    const closePicker = () => closeOverlay(picker);
+    $('.close', picker).onclick = closePicker;
+    $('#gn-ref-pick-cancel', picker).onclick = closePicker;
+    const input = $('#gn-ref-pick-input', picker);
+    $('#gn-ref-pick-ok', picker).onclick = async () => {
+      const parsed = parseChapterFromTitle(input.value || '');
+      if (!parsed) {
+        showAppStatus('Could not read a book and chapter from that.', 'fail');
+        return;
+      }
+      closePicker();
+      await setRefChapter(parsed.bookId, parsed.chapter, true);
+    };
+    setTimeout(() => { if (input) input.focus(); }, 60);
+  }
+
+  if (pickBtn) pickBtn.onclick = openRefPicker;
+  if (backBtn) {
+    backBtn.onclick = async () => {
+      const prev = refStack.pop();
+      if (!prev) { updateRefChrome(); return; }
+      refBookId = prev.bookId;
+      refChapter = prev.chapter;
+      updateRefChrome();
+      try {
+        refData = await loadChapterSummaryFor(refBookId, refChapter);
+      } catch (_) {
+        refData = null;
+      }
+      setLeftView(leftView);
+    };
+  }
+  if (jumpBtn) {
+    jumpBtn.onclick = async () => {
+      if (!refBookId || refChapter == null) {
+        showAppStatus('No reference chapter selected.', 'fail');
+        return;
+      }
+      if (currentBookId) {
+        const main = document.getElementById('main');
+        const book = books.find(b => b.id === currentBookId);
+        const label = book ? (book.name + ' ' + currentChapter) : (currentBookId + ' ' + currentChapter);
+        navStack.push({
+          bookId: currentBookId,
+          chapter: currentChapter,
+          verseKey: (typeof getNearestVerseKey === 'function' ? getNearestVerseKey() : null) || null,
+          scrollTop: main ? main.scrollTop : 0,
+          label
+        });
+        updateNavBackButton();
+      }
+      close();
+      await renderChapter(refBookId, refChapter);
+    };
+  }
+
+  // Initial reference chapter: title parse first, then fall back to open chapter
+  (async function initRef() {
+    const noteTitle = existing && existing.title ? existing.title : '';
+    const parsed = parseChapterFromTitle(noteTitle);
+    if (parsed) {
+      refBookId = parsed.bookId;
+      refChapter = parsed.chapter;
+    } else if (currentBookId && currentChapter != null) {
+      refBookId = currentBookId;
+      refChapter = currentChapter;
+    }
+    updateRefChrome();
+    try {
+      refData = refBookId ? await loadChapterSummaryFor(refBookId, refChapter) : null;
+    } catch (_) {
+      refData = null;
+    }
+    setLeftView('summary');
+  })();
+
   async function liveGeneralPage() {
     return pageGeneralNote({
       title: ($('#gn-title', overlay).value || '').trim() || 'Untitled note',
@@ -6223,7 +9122,24 @@ function openGeneralNoteEditor(existing) {
   $('#gn-print', overlay).onclick = async () => printStudyPage(await liveGeneralPage());
   $('#gn-copy', overlay).onclick = async () => copyStudyPage(await liveGeneralPage());
   $('.close', overlay).onclick = close;
-  $('#gn-cancel', overlay).onclick = close;
+  $('#gn-cancel', overlay).onclick = () => {
+    sealGeneralNoteDraft(false);
+    close();
+  };
+  function persistGnDraft() {
+    saveGnDraft(gnId, {
+      title: ($('#gn-title', overlay).value || ''),
+      text: ($('#gn-text', overlay).value || '')
+    });
+  }
+  const disposeGnDraft = wireDraftListeners([$('#gn-title', overlay), $('#gn-text', overlay)], persistGnDraft, overlay) || (() => {});
+  // clearDraft true = Save/Delete: last write is the clear, nothing may rewrite it.
+  // clearDraft false = Cancel / leave for Chapter study: keep the draft, but stop further writes.
+  sealGeneralNoteDraft = (clearDraft) => {
+    if (!clearDraft) persistGnDraft();
+    disposeGnDraft();
+    if (clearDraft) clearGnDraft(gnId);
+  };
   $('#gn-save', overlay).onclick = async () => {
     const title = ($('#gn-title', overlay).value || '').trim() || 'Untitled note';
     const text = $('#gn-text', overlay).value || '';
@@ -6235,6 +9151,7 @@ function openGeneralNoteEditor(existing) {
         imageIds: gnImgs.getIds(),
         createdAt: existing && existing.createdAt
       });
+      sealGeneralNoteDraft(true);
       close();
       openGeneralNotesList();
     } catch (_) {
@@ -6248,10 +9165,17 @@ function openGeneralNoteEditor(existing) {
       try {
         try { await storage.deleteNoteImages(existing.imageIds || []); } catch (_) {}
         await storage.deleteGeneralNote(existing.id);
-      } catch (_) {}
+        sealGeneralNoteDraft(true);
+      } catch (_) {
+        sealGeneralNoteDraft(true);
+      }
       close();
       openGeneralNotesList();
     };
+  }
+  const gnBox = $('#gn-text', overlay);
+  if (gnBox) {
+    attachChapterStudyKeyboardFix(gnBox);
   }
   setTimeout(() => {
     const t = $('#gn-title', overlay);
@@ -6348,19 +9272,19 @@ function compareSemver(a, b) {
 
 async function applyShellUpdate() {
   try {
+    // Delete every cache the app may have written
     if (window.caches) {
       const keys = await caches.keys();
-      await Promise.all(keys.filter((k) => String(k).startsWith('kjv-study-')).map((k) => caches.delete(k)));
+      await Promise.all(keys.map((k) => caches.delete(k)));
     }
+    // Unregister every service worker so the next load starts clean
     if ('serviceWorker' in navigator) {
       const regs = await navigator.serviceWorker.getRegistrations();
-      for (const r of regs) {
-        try { await r.update(); } catch (_) {}
-        if (r.waiting) r.waiting.postMessage({ type: 'SKIP_WAITING' });
-      }
+      await Promise.all(regs.map((r) => r.unregister().catch(() => {})));
     }
   } catch (_) {}
-  location.reload();
+  // Hard reload that bypasses the HTTP cache as much as the browser allows
+  location.reload(true);
 }
 
 async function checkForAppUpdate() {
@@ -6409,6 +9333,1281 @@ async function checkForAppUpdate() {
 }
 
 // ---------- Menu (Import, Settings, About) ----------
+
+// ---------- Chapter study (one session: verses, verse notes, chapter summary) ----------
+let chapterStudy = null;
+
+function chapterStudyBook() {
+  if (!chapterStudy) return null;
+  return books.find((b) => b.id === chapterStudy.bookId) || null;
+}
+
+function chapterStudyChapter() {
+  const book = chapterStudyBook();
+  if (!book) return null;
+  return (book.chapters || []).find((c) => Number(c.number) === Number(chapterStudy.chapter)) || null;
+}
+
+function chapterStudyVerses() {
+  const ch = chapterStudyChapter();
+  return (ch && ch.verses) ? ch.verses : [];
+}
+
+function chapterStudyKey(verseNum) {
+  if (!chapterStudy) return '';
+  return bible.verseKey(chapterStudy.bookId, chapterStudy.chapter, verseNum);
+}
+
+function chapterStudyLabel(verseNum) {
+  const book = chapterStudyBook();
+  const name = book ? book.name : chapterStudy.bookId;
+  return name + ' ' + chapterStudy.chapter + ':' + verseNum;
+}
+
+function chapterStudyTitle() {
+  const book = chapterStudyBook();
+  return (book ? book.name : '') + ' ' + (chapterStudy ? chapterStudy.chapter : '');
+}
+
+
+function noteCopyWithRange(rangeLabel, body) {
+  const range = String(rangeLabel || '').trim();
+  const text = String(body || '').replace(/\s+$/g, '');
+  if (!text) return '';
+  if (!range) return text;
+  return range + ' ' + text;
+}
+
+function fullRangeLabel(bookId, chapter, rangeStr) {
+  const r = String(rangeStr || '').trim();
+  if (!r) return '';
+  const meta = bible.CANONICAL_BOOKS.find((b) => b.id === bookId);
+  const name = meta ? meta.name : (bookId || '');
+  if (/^\d+:/.test(r)) return (name ? name + ' ' : '') + r;
+  if (chapter && /^\d+/.test(r)) return (name ? name + ' ' : '') + chapter + ':' + r;
+  return r;
+}
+
+async function loadChapterStudyNoteMap() {
+  const verses = chapterStudyVerses();
+  let privateNotes = [];
+  let sharedNotes = [];
+  try { privateNotes = await storage.getAllNotes(); } catch (_) { privateNotes = []; }
+  try { sharedNotes = await storage.getAllSharedNotes(); } catch (_) { sharedNotes = []; }
+  const map = {};
+  verses.forEach((v) => {
+    const key = chapterStudyKey(v.number);
+    const shared = (sharedNotes || []).find((n) => n && Array.isArray(n.verseKeys) && n.verseKeys.includes(key)) || null;
+    const priv = (privateNotes || []).find((n) => n && n.key === key) || null;
+    if (shared) {
+      map[key] = {
+        mode: 'shared',
+        text: String(shared.text || ''),
+        range: String(shared.range || ''),
+        imageIds: Array.isArray(shared.imageIds) ? shared.imageIds.slice() : [],
+        sharedId: shared.id,
+        linkCount: (shared.verseKeys || []).length
+      };
+    } else {
+      map[key] = {
+        mode: 'private',
+        text: priv ? String(priv.text || '') : '',
+        range: priv ? String(priv.range || '') : '',
+        imageIds: priv && Array.isArray(priv.imageIds) ? priv.imageIds.slice() : [],
+        sharedId: '',
+        linkCount: 0
+      };
+    }
+  });
+  return map;
+}
+
+async function saveChapterStudyNote(key, text) {
+  const cached = chapterStudy && chapterStudy.noteMap && chapterStudy.noteMap[key];
+  const body = String(text == null ? '' : text);
+  const imageIds = cached && Array.isArray(cached.imageIds) ? cached.imageIds.slice() : [];
+  if (cached && cached.mode === 'shared' && cached.sharedId) {
+    const shared = await storage.findSharedNoteForVerse(key);
+    if (!shared) return;
+    shared.text = body;
+    shared.imageIds = imageIds;
+    if (!Array.isArray(shared.verseKeys)) shared.verseKeys = [];
+    if (!shared.verseKeys.includes(key)) shared.verseKeys.push(key);
+    await storage.saveSharedNote(shared);
+    cached.text = body;
+    return;
+  }
+  await storage.setNote(key, body, imageIds);
+  if (cached) cached.text = body;
+  try { await paintVerseNoteState(key); } catch (_) {}
+}
+
+async function flushChapterStudyNotes(overlay) {
+  if (!overlay) return;
+  const boxes = overlay.querySelectorAll('textarea.cs-note');
+  for (const box of boxes) {
+    const key = box.dataset.key;
+    if (!key) continue;
+    const cached = chapterStudy && chapterStudy.noteMap && chapterStudy.noteMap[key];
+    const next = box.value || '';
+    if (cached && next === cached.text) continue;
+    await saveChapterStudyNote(key, next);
+  }
+}
+
+function rememberChapterStudySummaryCursor(el) {
+  if (!chapterStudy || !el || !el.classList || !el.classList.contains('cs-answer')) return;
+  chapterStudy.summaryFocus = {
+    box: Number(el.dataset.i),
+    start: el.selectionStart || 0,
+    end: el.selectionEnd || 0
+  };
+}
+
+function captureChapterStudySummary(overlay) {
+  if (!chapterStudy || !overlay) return;
+  const boxes = overlay.querySelectorAll('textarea.cs-answer');
+  if (!boxes.length) return;
+  const active = document.activeElement;
+  if (active && active.classList && active.classList.contains('cs-answer')) rememberChapterStudySummaryCursor(active);
+  chapterStudy.summaryDraft = Array.from(boxes).map((el) => el.value || '');
+  chapterStudy.summaryDirty = true;
+}
+
+function restoreChapterStudySummaryFocus(overlay) {
+  if (!chapterStudy || !chapterStudy.summaryFocus || !overlay) return;
+  const focus = chapterStudy.summaryFocus;
+  const box = overlay.querySelector('textarea.cs-answer[data-i="' + focus.box + '"]');
+  if (!box) return;
+  box.focus();
+  const end = box.value.length;
+  const start = Math.min(focus.start || 0, end);
+  const selEnd = Math.min(focus.end == null ? start : focus.end, end);
+  try { box.setSelectionRange(start, selEnd); } catch (_) {}
+  keepCaretComfortable(box);
+}
+
+async function loadChapterStudySummary() {
+  const title = chapterStudyTitle().trim();
+  let list = [];
+  try { list = await storage.getAllSummaryNotes(); } catch (_) { list = []; }
+  const found = fullestSummaryNote(list, title);
+  const ref = summaryRefFromTitle(title, 'chapter');
+  const lines = summaryQuestionLines('chapter', ref);
+  let answers = summaryAnswersFromNote(found, 'chapter');
+  const joined = String((found && found.text) || '').trim();
+  const legacy = String((found && found.legacyText) || '').trim();
+  const source = joined || legacy;
+  if (source) {
+    const recovered = answersFromSummaryText(source, lines);
+    answers = answers.map((a, i) => (String(a || '').trim() ? a : (recovered[i] || '')));
+  }
+  const chapterImages = Array.isArray(found && found.chapterImages)
+    ? found.chapterImages.map((im) => ({
+        id: String(im && im.id || ''),
+        explanation: String(im && im.explanation || '')
+      })).filter((im) => im.id)
+    : [];
+  return {
+    id: found && found.id,
+    createdAt: found && found.createdAt,
+    legacyText: found && found.legacyText ? String(found.legacyText) : '',
+    answers,
+    chapterImages
+  };
+}
+
+async function saveChapterStudySummary(overlay) {
+  if (!chapterStudy) return;
+  captureChapterStudySummary(overlay);
+  const draft = chapterStudy.summaryDraft;
+  if (!draft) return;
+  const loaded = chapterStudy.summaryLoaded || await loadChapterStudySummary();
+  chapterStudy.summaryLoaded = loaded;
+  const title = chapterStudyTitle().trim();
+  const ref = summaryRefFromTitle(title, 'chapter');
+  const lines = summaryQuestionLines('chapter', ref);
+  const prev = (loaded.answers || []).slice();
+  const answers = draft.slice(0, lines.length);
+  while (answers.length < lines.length) answers.push('');
+  // Never replace a non-empty stored answer with a blank unless the user confirms.
+  const cleared = [];
+  for (let i = 0; i < answers.length; i++) {
+    const was = String(prev[i] || '').trim();
+    const now = String(answers[i] || '').trim();
+    if (was && !now) {
+      cleared.push(lines[i] || ('answer ' + (i + 1)));
+    }
+  }
+  if (cleared.length) {
+    const msg = 'This will clear previously saved notes for:\n\n' + cleared.join('\n') + '\n\nContinue?';
+    if (!confirm(msg)) {
+      // Restore the previous non-empty answers and do not write.
+      chapterStudy.summaryDraft = prev.slice();
+      chapterStudy.summaryDirty = false;
+      return;
+    }
+  }
+  // For any remaining blanks, keep the previously stored non-empty value (safety).
+  for (let i = 0; i < answers.length; i++) {
+    if (!String(answers[i] || '').trim() && String(prev[i] || '').trim()) {
+      answers[i] = prev[i];
+    }
+  }
+  const keptLegacy = loaded.legacyText || '';
+  const joined = joinSummaryText(lines, answers);
+  const text = String(keptLegacy).trim()
+    ? (String(keptLegacy).replace(/\s+$/g, '') + '\n\n' + joined)
+    : joined;
+  const saved = await storage.saveSummaryNote({
+    id: loaded.id,
+    kind: 'chapter',
+    title,
+    ref,
+    answers,
+    legacyText: keptLegacy,
+    text,
+    createdAt: loaded.createdAt,
+    chapterImages: loaded.chapterImages || []
+  });
+  chapterStudy.summaryLoaded = {
+    id: saved.id,
+    createdAt: saved.createdAt,
+    legacyText: keptLegacy,
+    answers,
+    chapterImages: loaded.chapterImages || []
+  };
+  chapterStudy.summaryDraft = answers.slice();
+  chapterStudy.summaryDirty = false;
+}
+
+
+async function saveChapterStudyImages() {
+  if (!chapterStudy) return;
+  if (!chapterStudy.summaryLoaded) chapterStudy.summaryLoaded = await loadChapterStudySummary();
+  const loaded = chapterStudy.summaryLoaded;
+  const title = chapterStudyTitle().trim();
+  const ref = summaryRefFromTitle(title, 'chapter');
+  const images = (chapterStudy.chapterImages || []).map((im) => ({
+    id: String(im.id || ''),
+    explanation: String(im.explanation || '')
+  })).filter((im) => im.id);
+  let stored = null;
+  try {
+    const all = await storage.getAllSummaryNotes();
+    stored = (all || []).find((n) => n && loaded.id && n.id === loaded.id) || null;
+  } catch (_) {}
+  const saved = await storage.saveSummaryNote({
+    id: loaded.id,
+    kind: 'chapter',
+    title,
+    ref,
+    answers: (stored && stored.answers) || loaded.answers || [],
+    legacyText: (stored && stored.legacyText) || loaded.legacyText || '',
+    text: (stored && stored.text) || loaded.text || '',
+    chapterImages: images,
+    createdAt: (stored && stored.createdAt) || loaded.createdAt
+  });
+  if (saved && saved.id) {
+    loaded.id = saved.id;
+    loaded.chapterImages = images;
+  }
+  chapterStudy.summaryLoaded = loaded;
+}
+
+
+function chapterStudyColoredHtml(text, key) {
+  const plain = text || '';
+  const raw = (chapterStudy && chapterStudy.highlightMap && chapterStudy.highlightMap[key]) || [];
+  const ranges = normalizeRanges(raw, plain.length);
+  return buildColoredHtml(plain, ranges, false);
+}
+
+async function ensureChapterStudyHighlights(force) {
+  if (!chapterStudy) return;
+  if (chapterStudy.highlightMap && !force) return;
+  const verses = chapterStudyVerses();
+  const keys = verses.map((v) => chapterStudyKey(v.number));
+  let maps = { highlightMap: {} };
+  try {
+    maps = await storage.getChapterVerseMaps(keys);
+  } catch (_) {}
+  chapterStudy.highlightMap = Object.assign({}, maps.highlightMap || {});
+}
+
+function captureSelectionFromStudyEl(textEl, key) {
+  if (!textEl || !key) return null;
+  const result = getSelectionOffsets(textEl);
+  if (!result) return null;
+  pendingSelection = { key, start: result.start, end: result.end, text: result.text };
+  return pendingSelection;
+}
+
+function lockStudySelection(key, textEl) {
+  let locked = null;
+  if (pendingSelection && pendingSelection.key === key && pendingSelection.end > pendingSelection.start) {
+    locked = {
+      key: pendingSelection.key,
+      start: pendingSelection.start,
+      end: pendingSelection.end,
+      text: pendingSelection.text
+    };
+  }
+  if (!locked && textEl) {
+    const live = captureSelectionFromStudyEl(textEl, key);
+    if (live) locked = live;
+  }
+  if (locked && locked.text) {
+    const plain = (textEl && textEl.textContent) || '';
+    const selText = stripLeadingVerseNum(String(locked.text)).trim();
+    if (selText && plain && selText.length < plain.length) {
+      let located = locateSelected(plain, selText, locked.start || 0);
+      if (!located && plain.startsWith(selText)) located = { start: 0, end: selText.length };
+      if (!located) located = locateSelected(plain, selText, 0);
+      if (located && (located.end - located.start) < plain.length) {
+        locked = { key, start: located.start, end: located.end, text: plain.slice(located.start, located.end) };
+      }
+    }
+  }
+  return locked;
+}
+
+async function refreshAfterChapterStudyColor(overlay) {
+  pendingSelection = null;
+  try { window.getSelection().removeAllRanges(); } catch (_) {}
+  paintChapterStudyStrip(overlay);
+  await paintChapterStudyBody(overlay);
+  try {
+    if (currentBookId && currentChapter) {
+      const main = document.getElementById('main');
+      const scrollTop = main ? main.scrollTop : 0;
+      await renderChapter(currentBookId, currentChapter, { preserveScroll: scrollTop });
+    }
+  } catch (_) {}
+}
+
+async function applyChapterStudyColor(overlay, key, colorId, sel, senseResolved) {
+  const parsed = bible.parseKey(key);
+  const plain = bible.getVerseText(books, parsed.bookId, parsed.chapter, parsed.verse) || '';
+  const planned = precision.planColorApply(plain, colorId, parsed.bookId, sel, senseResolved ? { senseResolved: true } : null);
+  if (planned.needSense) {
+    openChapterStudySensePanel(overlay, key, colorId, sel, planned);
+    return;
+  }
+  let ranges = normalizeRanges(await storage.getHighlights(key), plain.length);
+  ranges = precision.mergeRanges(
+    planned.mode === 'whole-verse' ? [] : ranges,
+    planned.ranges,
+    plain.length
+  );
+  if (planned.mode === 'whole-verse') ranges = planned.ranges;
+  await storage.setHighlights(key, ranges);
+  if (chapterStudy) {
+    if (!chapterStudy.highlightMap) chapterStudy.highlightMap = {};
+    chapterStudy.highlightMap[key] = ranges;
+  }
+  closeChapterStudyColorPanel(overlay);
+  if (planned.note) showAppStatus(planned.note, 'ok');
+  await refreshAfterChapterStudyColor(overlay);
+}
+
+async function clearChapterStudySelection(overlay, key, sel) {
+  if (!sel || sel.end <= sel.start) {
+    showAppStatus('Select the words to clear first.', 'fail');
+    return;
+  }
+  const parsed = bible.parseKey(key);
+  const plain = bible.getVerseText(books, parsed.bookId, parsed.chapter, parsed.verse) || '';
+  const ranges = normalizeRanges(await storage.getHighlights(key), plain.length);
+  const punched = [];
+  for (const r of ranges) {
+    if (r.end <= sel.start || r.start >= sel.end) punched.push(r);
+    else {
+      if (r.start < sel.start) punched.push({ color: r.color, start: r.start, end: sel.start });
+      if (r.end > sel.end) punched.push({ color: r.color, start: sel.end, end: r.end });
+    }
+  }
+  await storage.setHighlights(key, punched);
+  if (chapterStudy) {
+    if (!chapterStudy.highlightMap) chapterStudy.highlightMap = {};
+    chapterStudy.highlightMap[key] = punched;
+  }
+  closeChapterStudyColorPanel(overlay);
+  showAppStatus('Cleared color on the selected words.', 'ok');
+  await refreshAfterChapterStudyColor(overlay);
+}
+
+async function clearChapterStudyVerse(overlay, key) {
+  await storage.setHighlights(key, []);
+  if (chapterStudy) {
+    if (!chapterStudy.highlightMap) chapterStudy.highlightMap = {};
+    chapterStudy.highlightMap[key] = [];
+  }
+  closeChapterStudyColorPanel(overlay);
+  showAppStatus('Cleared colors on this verse.', 'ok');
+  await refreshAfterChapterStudyColor(overlay);
+}
+
+function closeChapterStudyColorPanel(overlay) {
+  const old = overlay && overlay.querySelector('#cs-color-panel');
+  if (old) old.remove();
+}
+
+function openChapterStudyColorPanel(overlay, key, textEl) {
+  closeChapterStudyColorPanel(overlay);
+  const sel = lockStudySelection(key, textEl);
+  const parsed = bible.parseKey(key);
+  const book = books.find((b) => b.id === parsed.bookId);
+  const ref = (book ? book.name : parsed.bookId) + ' ' + parsed.chapter + ':' + parsed.verse;
+  const selHtml = sel
+    ? '<p class="cs-color-sel">Selected: “' + escapeHtml(sel.text.slice(0, 80)) + (sel.text.length > 80 ? '…' : '') + '”</p>'
+    : '<p class="cs-color-sel">No selection — color applies to the whole verse.</p>';
+  const chips = analyze.allColors().map((c) =>
+    '<button type="button" class="cs-color-chip" data-color="' + escapeHtml(c.id) + '" title="' + escapeHtml(c.label + ' — ' + c.meaning) + '">' +
+      '<span class="swatch" style="background:' + c.hex + '"></span>' +
+      '<span>' + escapeHtml(c.meaning) + '</span>' +
+    '</button>'
+  ).join('');
+  const panel = document.createElement('div');
+  panel.id = 'cs-color-panel';
+  panel.className = 'cs-color-panel';
+  panel.innerHTML =
+    '<div class="cs-color-top">' +
+      '<strong>' + escapeHtml(ref) + '</strong>' +
+      '<button type="button" id="cs-color-done">Done</button>' +
+    '</div>' +
+    selHtml +
+    '<div class="cs-color-chips">' + chips + '</div>' +
+    '<div class="cs-color-extra">' +
+      '<button type="button" id="cs-color-clear-sel">Clear selected</button>' +
+      '<button type="button" id="cs-color-clear-all">Clear verse</button>' +
+    '</div>';
+  const scroll = overlay.querySelector('.cs-scroll') || overlay;
+  scroll.appendChild(panel);
+  panel.querySelector('#cs-color-done').onclick = () => closeChapterStudyColorPanel(overlay);
+  panel.querySelectorAll('.cs-color-chip').forEach((btn) => {
+    btn.onclick = () => applyChapterStudyColor(overlay, key, btn.dataset.color, sel, false);
+  });
+  panel.querySelector('#cs-color-clear-sel').onclick = () => clearChapterStudySelection(overlay, key, sel);
+  panel.querySelector('#cs-color-clear-all').onclick = () => clearChapterStudyVerse(overlay, key);
+  panel.scrollIntoView({ block: 'nearest' });
+}
+
+function openChapterStudySensePanel(overlay, key, colorId, sel, planned) {
+  closeChapterStudyColorPanel(overlay);
+  const token = planned.needSense;
+  const choices = precision.senseChoices(token.key) || [];
+  const panel = document.createElement('div');
+  panel.id = 'cs-color-panel';
+  panel.className = 'cs-color-panel';
+  panel.innerHTML =
+    '<div class="cs-color-top"><strong>Pick the sense</strong><button type="button" id="cs-color-done">Cancel</button></div>' +
+    '<p class="cs-color-sel">' + escapeHtml(planned.note || 'This word has more than one sense.') + '</p>' +
+    '<div class="cs-color-extra">' +
+      choices.map((c) => '<button type="button" data-sense="' + escapeHtml(c.id) + '" data-color="' + escapeHtml(c.colorId || '') + '">' + escapeHtml(c.label) + '</button>').join('') +
+    '</div>';
+  const scroll = overlay.querySelector('.cs-scroll') || overlay;
+  scroll.appendChild(panel);
+  panel.querySelector('#cs-color-done').onclick = () => closeChapterStudyColorPanel(overlay);
+  panel.querySelectorAll('[data-sense]').forEach((btn) => {
+    btn.onclick = async () => {
+      const senseColor = btn.dataset.color;
+      if (!senseColor) {
+        closeChapterStudyColorPanel(overlay);
+        showAppStatus('Left unpainted — sense is not a color subject.', 'ok');
+        return;
+      }
+      const choice = choices.find((c) => c.id === btn.dataset.sense);
+      const parsed = bible.parseKey(key);
+      const plain = bible.getVerseText(books, parsed.bookId, parsed.chapter, parsed.verse) || '';
+      const span = precision.identifySpan(plain, token, btn.dataset.sense) || token;
+      const reason = (choice && choice.reason) || 'Sense kept';
+      const useSel = { start: span.start, end: span.end };
+      await applyChapterStudyColor(overlay, key, senseColor, useSel, true);
+    };
+  });
+}
+
+function wireChapterStudyColorButtons(overlay) {
+  overlay.querySelectorAll('.cs-color').forEach((btn) => {
+    const early = (e) => {
+      const row = btn.closest('.cs-row');
+      const textEl = row && row.querySelector('.cs-verse-text');
+      const key = btn.dataset.key;
+      if (textEl && key) captureSelectionFromStudyEl(textEl, key);
+    };
+    btn.addEventListener('pointerdown', early, { capture: true });
+    btn.addEventListener('touchstart', early, { capture: true, passive: true });
+    btn.addEventListener('mousedown', early, { capture: true });
+    btn.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const row = btn.closest('.cs-row');
+      const textEl = row && row.querySelector('.cs-verse-text');
+      const key = btn.dataset.key;
+      if (!key) return;
+      if (!(pendingSelection && pendingSelection.key === key)) {
+        captureSelectionFromStudyEl(textEl, key);
+      }
+      openChapterStudyColorPanel(overlay, key, textEl);
+    };
+  });
+}
+
+function paintChapterStudyStrip(overlay) {
+  const strip = overlay.querySelector('#cs-strip');
+  const verseSelect = overlay.querySelector('#cs-verse-select');
+  if (!strip || !chapterStudy) return;
+  const verses = chapterStudyVerses();
+  const hit = verses.find((v) => Number(v.number) === Number(chapterStudy.verse)) || verses[0];
+  if (!hit) {
+    strip.textContent = '';
+    if (verseSelect) verseSelect.value = '';
+    return;
+  }
+  chapterStudy.verse = Number(hit.number);
+  if (verseSelect) verseSelect.value = String(hit.number);
+  strip.innerHTML = '<strong>' + escapeHtml(chapterStudyLabel(hit.number)) + '</strong> ' + chapterStudyColoredHtml(hit.text || '', chapterStudyKey(hit.number));
+}
+
+function markChapterStudyVerse(overlay, skipScroll) {
+  overlay.querySelectorAll('.cs-row').forEach((row) => {
+    row.classList.toggle('cs-on', Number(row.dataset.verse) === Number(chapterStudy.verse));
+  });
+  if (skipScroll) return;
+  const on = overlay.querySelector('.cs-row.cs-on');
+  const scroller = overlay.querySelector('.cs-scroll');
+  if (!on || !scroller) return;
+  const top = on.offsetTop - scroller.offsetTop;
+  scroller.scrollTop = Math.max(0, top - 8);
+}
+
+async function paintChapterStudyBody(overlay) {
+  const body = overlay.querySelector('#cs-body');
+  if (!body || !chapterStudy) return;
+  const view = chapterStudy.view || 'verses';
+  const verses = chapterStudyVerses();
+  if (view === 'verses' || view === 'notes') {
+    await ensureChapterStudyHighlights(false);
+  }
+  if (view === 'notes') {
+    if (!chapterStudy.noteMap) chapterStudy.noteMap = await loadChapterStudyNoteMap();
+    body.innerHTML = verses.map((v) => {
+      const key = chapterStudyKey(v.number);
+      const note = chapterStudy.noteMap[key] || { mode: 'private', text: '', imageIds: [], linkCount: 0 };
+      const shared = note.mode === 'shared'
+        ? ('<p class="cs-meta">Shared note — edit here updates all ' + note.linkCount + ' linked verses. Images stay attached.</p>')
+        : (note.imageIds && note.imageIds.length
+          ? '<p class="cs-meta">Image stays on this note. The verse Note tool still edits images.</p>'
+          : '');
+      return '<article class="cs-row" data-verse="' + v.number + '" data-key="' + escapeHtml(key) + '">' +
+        '<div class="cs-row-head">' +
+          '<button type="button" class="cs-pick" data-verse="' + v.number + '">' + escapeHtml(chapterStudyLabel(v.number)) + '</button>' +
+          '<button type="button" class="cs-color" data-verse="' + v.number + '" data-key="' + escapeHtml(key) + '">Color</button>' +
+          '<button type="button" class="cs-copy-note" data-verse="' + v.number + '" data-key="' + escapeHtml(key) + '">Copy</button>' +
+        '</div>' +
+        '<p class="cs-verse-text">' + chapterStudyColoredHtml(v.text || '', key) + '</p>' +
+        shared +
+        '<textarea class="cs-note" data-key="' + escapeHtml(key) + '" rows="4" placeholder="Verse note" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">' + escapeHtml(note.text || '') + '</textarea>' +
+        '</article>';
+    }).join('') + '<button type="button" id="cs-copy-notes" style="width:100%;margin-top:0.6rem;min-height:48px">Copy these verse notes</button>';
+    body.querySelectorAll('.cs-pick').forEach((btn) => {
+      btn.onclick = () => setChapterStudyVerse(overlay, Number(btn.dataset.verse));
+    });
+    body.querySelectorAll('.cs-copy-note').forEach((btn) => {
+      btn.onclick = async () => {
+        const key = btn.dataset.key;
+        if (!key) return;
+        const box = body.querySelector('textarea.cs-note[data-key="' + key + '"]');
+        const text = (box ? box.value : ((chapterStudy.noteMap && chapterStudy.noteMap[key] && chapterStudy.noteMap[key].text) || '')).trim();
+        if (!text) {
+          showAppStatus('No note on this verse.', 'fail');
+          return;
+        }
+        const note = chapterStudy.noteMap && chapterStudy.noteMap[key];
+        const rangeLabel = note && note.range
+          ? fullRangeLabel(chapterStudy.bookId, chapterStudy.chapter, note.range)
+          : '';
+        const ok = await copyText(noteCopyWithRange(rangeLabel, text));
+        showAppStatus(ok ? 'Copied note.' : 'Could not copy.', ok ? 'ok' : 'fail');
+      };
+    });
+    body.querySelectorAll('textarea.cs-note').forEach((box) => {
+      box.addEventListener('focus', () => {
+        const row = box.closest('.cs-row');
+        if (row) setChapterStudyVerse(overlay, Number(row.dataset.verse), true);
+        setTimeout(() => {
+          const host = box.closest('.cs-scroll');
+          if (host) {
+            const br = box.getBoundingClientRect();
+            const hr = host.getBoundingClientRect();
+            const fullyVisible = br.top >= hr.top + 8 && br.bottom <= hr.bottom - 24;
+            if (!fullyVisible) {
+              box.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+            }
+          }
+        }, 40);
+      });
+      box.addEventListener('keydown', (e) => e.stopPropagation());
+      box.addEventListener('keyup', (e) => e.stopPropagation());
+      box.addEventListener('input', (e) => e.stopPropagation());
+      box.addEventListener('blur', async () => {
+        try { await saveChapterStudyNote(box.dataset.key, box.value || ''); } catch (_) {
+          showAppStatus('Could not save that verse note.', 'fail');
+        }
+      });
+      attachChapterStudyKeyboardFix(box);
+    });
+    const copyBtn = body.querySelector('#cs-copy-notes');
+    if (copyBtn) copyBtn.onclick = () => copyChapterStudyNotes(overlay);
+  } else if (view === 'summary') {
+    if (!chapterStudy.summaryLoaded) chapterStudy.summaryLoaded = await loadChapterStudySummary();
+    if (!chapterStudy.summaryDraft) chapterStudy.summaryDraft = chapterStudy.summaryLoaded.answers.slice();
+    const title = chapterStudyTitle().trim();
+    const ref = summaryRefFromTitle(title, 'chapter');
+    const lines = summaryQuestionLines('chapter', ref);
+    body.innerHTML = '<p class="cs-meta">Same four questions as this chapter’s summary. Saving here writes that summary, not a second note. Tap “Copy this answer” under any box to copy only that answer.</p>' +
+      lines.map((line, i) => {
+        const val = chapterStudy.summaryDraft[i] == null ? '' : chapterStudy.summaryDraft[i];
+        return '<p class="sn-q-label">' + escapeHtml(line) + '</p>' +
+          '<textarea class="cs-answer sn-answer" data-i="' + i + '" rows="4">' + escapeHtml(val) + '</textarea>' +
+          '<button type="button" class="cs-copy-answer" data-i="' + i + '" style="width:100%;margin:0.1rem 0 0.55rem;min-height:40px;font-size:0.95rem">Copy this answer</button>';
+      }).join('') +
+      '<button type="button" id="cs-copy-summary" style="width:100%;margin-top:0.7rem;min-height:48px">Copy this summary</button>' +
+      '<button type="button" id="cs-save-summary" style="width:100%;margin-top:0.45rem;min-height:52px">Save chapter summary</button>';
+    body.querySelectorAll('textarea.cs-answer').forEach((box) => {
+      // Do not call pauseChapterStudySettleWhileSelecting — it previously locked touch-action
+      // and overflow on the host, which interrupted native selection and copy.
+      box.addEventListener('focus', () => {
+        rememberChapterStudySummaryCursor(box);
+      });
+      box.addEventListener('keydown', (e) => e.stopPropagation());
+      box.addEventListener('keyup', (e) => {
+        e.stopPropagation();
+        rememberChapterStudySummaryCursor(box);
+      });
+      box.addEventListener('pointerup', () => rememberChapterStudySummaryCursor(box));
+      box.addEventListener('input', (e) => {
+        e.stopPropagation();
+        if (chapterStudy) {
+          const i = Number(box.dataset.i);
+          if (!chapterStudy.summaryDraft) chapterStudy.summaryDraft = [];
+          chapterStudy.summaryDraft[i] = box.value || '';
+          chapterStudy.summaryDirty = true;
+        }
+        rememberChapterStudySummaryCursor(box);
+      });
+      growSummaryBox(box);
+      attachChapterStudyKeyboardFix(box);
+    });
+    body.querySelectorAll('button.cs-copy-answer').forEach((btn) => {
+      btn.onclick = async () => {
+        const i = Number(btn.dataset.i);
+        const box = body.querySelector('textarea.cs-answer[data-i="' + i + '"]');
+        const text = box ? String(box.value || '') : '';
+        if (!text.trim()) {
+          showAppStatus('Nothing to copy.', 'fail');
+          return;
+        }
+        try {
+          const ok = await copyText(text);
+          showAppStatus(ok ? 'Copied this answer.' : 'Could not copy.', ok ? 'ok' : 'fail');
+        } catch (_) {
+          showAppStatus('Could not copy this answer.', 'fail');
+        }
+      };
+    });
+    if (chapterStudy.summaryFocus) {
+      setTimeout(() => restoreChapterStudySummaryFocus(overlay), 0);
+      setTimeout(() => restoreChapterStudySummaryFocus(overlay), 60);
+    }
+    const copyBtn = body.querySelector('#cs-copy-summary');
+    if (copyBtn) {
+      copyBtn.onclick = async () => {
+        try {
+          captureChapterStudySummary(overlay);
+          const title = chapterStudyTitle().trim();
+          const answers = (chapterStudy.summaryDraft || []).slice();
+          const loaded = chapterStudy.summaryLoaded || {};
+          const page = {
+            title,
+            kind: 'Chapter summary',
+            blocks: summaryBlocksFromAnswers(title, SUMMARY_CHAPTER_QS, answers, loaded.legacyText || '')
+          };
+          const ok = await copyText(studyPagePlain(page));
+          showAppStatus(ok ? 'Copied this summary.' : 'Could not copy.', ok ? 'ok' : 'fail');
+        } catch (_) {
+          showAppStatus('Could not copy this summary.', 'fail');
+        }
+      };
+    }
+    const saveBtn = body.querySelector('#cs-save-summary');
+    if (saveBtn) {
+      saveBtn.onclick = async () => {
+        try {
+          await saveChapterStudySummary(overlay);
+          showAppStatus('Chapter summary saved.', 'ok');
+        } catch (_) {
+          showAppStatus('Could not save the chapter summary.', 'fail');
+        }
+      };
+    }
+  } else if (view === 'images') {
+    if (!chapterStudy.summaryLoaded) chapterStudy.summaryLoaded = await loadChapterStudySummary();
+    if (!chapterStudy.chapterImages) {
+      chapterStudy.chapterImages = (chapterStudy.summaryLoaded.chapterImages || []).map((im) => ({
+        id: im.id,
+        explanation: im.explanation || ''
+      }));
+    }
+    const imgs = chapterStudy.chapterImages;
+    body.innerHTML = '<p class="cs-meta">Add one image, write its description, then add another if you need it. Descriptions save as you leave the box.</p>' +
+      '<div id="cs-img-list"></div>' +
+      '<label class="img-add" id="cs-img-add">' +
+        '<span id="cs-img-add-label">Add image</span>' +
+        '<input type="file" id="cs-img-file" accept="image/*" hidden>' +
+      '</label>';
+    const listEl = body.querySelector('#cs-img-list');
+    const addLabel = body.querySelector('#cs-img-add-label');
+    async function paintImages(focusIndex) {
+      if (addLabel) addLabel.textContent = imgs.length ? 'Add another image' : 'Add image';
+      if (!imgs.length) {
+        listEl.innerHTML = '<p class="theme-note">No image yet.</p>';
+        return;
+      }
+      listEl.innerHTML = imgs.map((im, i) =>
+        '<article class="img-card" data-i="' + i + '">' +
+          '<p class="img-card-n">Image ' + (i + 1) + '</p>' +
+          '<button type="button" class="img-card-open" data-src-id="' + escapeHtml(im.id) + '" aria-label="Open image ' + (i + 1) + ' full size">' +
+            '<img class="img-card-pic" alt="Image ' + (i + 1) + '" data-src-id="' + escapeHtml(im.id) + '">' +
+            '<span class="img-card-hint">Tap for full size</span>' +
+          '</button>' +
+          '<label class="img-card-label" for="cs-img-exp-' + i + '">Description</label>' +
+          '<textarea class="img-card-text" id="cs-img-exp-' + i + '" data-i="' + i + '" rows="5" placeholder="What does this image show?"></textarea>' +
+          '<button type="button" class="img-card-remove" data-i="' + i + '">Remove this image</button>' +
+        '</article>'
+      ).join('');
+      listEl.querySelectorAll('.img-card-text').forEach((box) => {
+        const i = Number(box.dataset.i);
+        box.value = imgs[i] ? (imgs[i].explanation || '') : '';
+      });
+      for (const img of listEl.querySelectorAll('img[data-src-id]')) {
+        const url = await noteImageObjectUrl(img.getAttribute('data-src-id'));
+        if (url) img.src = url;
+      }
+      listEl.querySelectorAll('.img-card-open').forEach((btn) => {
+        btn.onclick = async () => {
+          const url = await noteImageObjectUrl(btn.getAttribute('data-src-id'));
+          openNoteImageViewer(url, 'Image');
+        };
+      });
+      listEl.querySelectorAll('.img-card-text').forEach((box) => {
+        box.addEventListener('input', () => {
+          const i = Number(box.dataset.i);
+          if (imgs[i]) imgs[i].explanation = box.value;
+        });
+        box.addEventListener('blur', async () => {
+          const i = Number(box.dataset.i);
+          if (imgs[i]) imgs[i].explanation = box.value;
+          try { await saveChapterStudyImages(); } catch (_) {}
+        });
+        attachChapterStudyKeyboardFix(box);
+      });
+      listEl.querySelectorAll('.img-card-remove').forEach((btn) => {
+        btn.onclick = async () => {
+          const i = Number(btn.dataset.i);
+          const removed = imgs.splice(i, 1)[0];
+          if (removed && removed.id) {
+            try { await storage.deleteNoteImage(removed.id); } catch (_) {}
+            revokeNoteImageUrl(removed.id);
+          }
+          await saveChapterStudyImages();
+          await paintImages();
+        };
+      });
+      if (focusIndex != null) {
+        const box = listEl.querySelector('#cs-img-exp-' + focusIndex);
+        if (box) {
+          box.scrollIntoView({ block: 'center' });
+          box.focus();
+        }
+      }
+    }
+    await paintImages();
+    const fileInput = body.querySelector('#cs-img-file');
+    if (fileInput) {
+      fileInput.onchange = async () => {
+        const file = fileInput.files && fileInput.files[0];
+        fileInput.value = '';
+        if (!file) return;
+        if (!String(file.type || '').startsWith('image/')) {
+          alert('Please choose an image.');
+          return;
+        }
+        try {
+          const rec = await storage.saveNoteImage(file);
+          imgs.push({ id: rec.id, explanation: '' });
+          await saveChapterStudyImages();
+          await paintImages(imgs.length - 1);
+        } catch (_) {
+          alert('Could not save that image.');
+        }
+      };
+    }
+  } else {
+    body.innerHTML = verses.map((v) => {
+      const key = chapterStudyKey(v.number);
+      return '<article class="cs-row" data-verse="' + v.number + '" data-key="' + escapeHtml(key) + '">' +
+        '<div class="cs-row-head">' +
+          '<button type="button" class="cs-pick" data-verse="' + v.number + '">' + escapeHtml(chapterStudyLabel(v.number)) + '</button>' +
+          '<button type="button" class="cs-color" data-verse="' + v.number + '" data-key="' + escapeHtml(key) + '">Color</button>' +
+        '</div>' +
+        '<p class="cs-verse-text">' + chapterStudyColoredHtml(v.text || '', key) + '</p>' +
+        '</article>';
+    }).join('');
+    body.querySelectorAll('.cs-pick').forEach((btn) => {
+      btn.onclick = () => setChapterStudyVerse(overlay, Number(btn.dataset.verse));
+    });
+  }
+  wireChapterStudyColorButtons(overlay);
+  markChapterStudyVerse(overlay);
+  overlay.querySelectorAll('.cs-tab').forEach((tab) => {
+    tab.classList.toggle('cs-tab-on', tab.dataset.view === view);
+  });
+  const viewLabel = overlay.querySelector('#cs-view-label');
+  if (viewLabel) {
+    const labels = { verses: 'Verses', notes: 'Verse notes', summary: 'Chapter summary', images: 'Images' };
+    viewLabel.textContent = labels[view] || view;
+  }
+}
+
+function setChapterStudyVerse(overlay, verseNum, fromNoteFocus) {
+  const verses = chapterStudyVerses();
+  if (!verses.length || !chapterStudy) return;
+  const nums = verses.map((v) => Number(v.number));
+  if (!nums.includes(Number(verseNum))) return;
+  chapterStudy.verse = Number(verseNum);
+  paintChapterStudyStrip(overlay);
+  markChapterStudyVerse(overlay, !!fromNoteFocus);
+  if (!fromNoteFocus) {
+    const on = overlay.querySelector('.cs-row.cs-on textarea');
+    if (on && document.activeElement !== on) on.focus();
+  }
+}
+
+async function switchChapterStudyView(overlay, view) {
+  if (!chapterStudy || chapterStudy.view === view) return;
+  try {
+    if (chapterStudy.view === 'notes') await flushChapterStudyNotes(overlay);
+    if (chapterStudy.view === 'summary') captureChapterStudySummary(overlay);
+    if (chapterStudy.view === 'images') {
+      try { await saveChapterStudyImages(); } catch (_) {}
+    }
+  } catch (_) {
+    showAppStatus('Could not keep the last edit.', 'fail');
+    return;
+  }
+  chapterStudy.view = view;
+  await paintChapterStudyBody(overlay);
+}
+
+async function copyChapterStudyNotes(overlay) {
+  try { await flushChapterStudyNotes(overlay); } catch (_) {}
+  const verses = chapterStudyVerses();
+  const lines = [];
+  verses.forEach((v) => {
+    const key = chapterStudyKey(v.number);
+    const note = chapterStudy.noteMap && chapterStudy.noteMap[key];
+    const text = note ? String(note.text || '').trim() : '';
+    if (!text) return;
+    const rangeLabel = note && note.range
+      ? fullRangeLabel(chapterStudy.bookId, chapterStudy.chapter, note.range)
+      : chapterStudyLabel(v.number);
+    lines.push(noteCopyWithRange(rangeLabel, text));
+    lines.push('');
+  });
+  if (!lines.length) {
+    showAppStatus('No verse notes in this chapter.', 'fail');
+    return;
+  }
+  const ok = await copyText(lines.join('\n').trim());
+  showAppStatus(ok ? 'Copied verse notes in order.' : 'Could not copy.', ok ? 'ok' : 'fail');
+}
+
+async function leaveChapterStudy(overlay) {
+  if (chapterStudy && chapterStudy._leaving) return;
+  if (chapterStudy) chapterStudy._leaving = true;
+  const place = chapterStudy
+    ? { bookId: chapterStudy.bookId, chapter: chapterStudy.chapter, verse: chapterStudy.verse }
+    : null;
+  try {
+    if (overlay && chapterStudy) {
+      await flushChapterStudyNotes(overlay);
+      if (chapterStudy.summaryDirty) {
+        await saveChapterStudySummary(overlay);
+      }
+    }
+  } catch (_) {
+    showAppStatus('Could not save the chapter study edits.', 'fail');
+  }
+  chapterStudy = null;
+  closeOverlay(overlay);
+  if (resumeGeneralNote) {
+    const draft = resumeGeneralNote;
+    resumeGeneralNote = null;
+    openGeneralNoteEditor(draft);
+    return;
+  }
+  if (place && place.bookId) {
+    const key = bible.verseKey(place.bookId, place.chapter, place.verse);
+    try { await renderChapter(place.bookId, place.chapter, { scrollToKey: key }); } catch (_) {}
+  }
+}
+
+
+function chapterStudyLabelShort(bookId, chapter) {
+  const book = books.find((b) => b.id === bookId);
+  return (book ? book.name : bookId) + ' ' + chapter;
+}
+
+function pushChapterStudyRecent(bookId, chapter) {
+  if (!chapterStudy) return;
+  const startId = chapterStudy.startingBookId;
+  const startCh = chapterStudy.startingChapter;
+  if (bookId === startId && Number(chapter) === Number(startCh)) return;
+  const rec = chapterStudy.recent || [];
+  const filtered = rec.filter((r) => !(r.bookId === bookId && Number(r.chapter) === Number(chapter)));
+  filtered.unshift({ bookId, chapter: Number(chapter) });
+  chapterStudy.recent = filtered.slice(0, 5);
+}
+
+async function applyChapterStudySwitch(studyOverlay, bookId, chapter) {
+  if (!chapterStudy || !studyOverlay) return;
+  const book = books.find((b) => b.id === bookId);
+  const ch = book && (book.chapters || []).find((c) => Number(c.number) === Number(chapter));
+  if (!book || !ch || !(ch.verses || []).length) {
+    showAppStatus('That chapter is not available.', 'fail');
+    return;
+  }
+  try {
+    if (chapterStudy.view === 'notes') await flushChapterStudyNotes(studyOverlay);
+    if (chapterStudy.view === 'summary') captureChapterStudySummary(studyOverlay);
+    if (chapterStudy.view === 'images') {
+      try { await saveChapterStudyImages(); } catch (_) {}
+    }
+  } catch (_) {
+    showAppStatus('Could not keep the last edit before switching.', 'fail');
+    return;
+  }
+  pushChapterStudyRecent(chapterStudy.bookId, chapterStudy.chapter);
+  chapterStudy.bookId = bookId;
+  chapterStudy.chapter = Number(chapter);
+  chapterStudy.verse = Number(ch.verses[0].number) || 1;
+  chapterStudy.noteMap = null;
+  chapterStudy.summaryLoaded = null;
+  chapterStudy.summaryDraft = null;
+  chapterStudy.summaryDirty = false;
+  const titleEl = studyOverlay.querySelector('.search-title');
+  if (titleEl) titleEl.textContent = 'Chapter study · ' + chapterStudyLabelShort(bookId, chapter);
+  const verseSelect = studyOverlay.querySelector('#cs-verse-select');
+  if (verseSelect) {
+    const verses = chapterStudyVerses();
+    verseSelect.innerHTML = verses.map((v) => {
+      const n = Number(v.number);
+      return '<option value="' + n + '">' + n + '</option>';
+    }).join('');
+    verseSelect.value = String(chapterStudy.verse);
+  }
+  await ensureChapterStudyHighlights(true);
+  paintChapterStudyStrip(studyOverlay);
+  await paintChapterStudyBody(studyOverlay);
+  showAppStatus('Switched to ' + chapterStudyLabelShort(bookId, chapter) + '.', 'ok');
+}
+
+function openSwitchChapter(studyOverlay) {
+  if (!chapterStudy) return;
+  const startLabel = chapterStudyLabelShort(chapterStudy.startingBookId, chapterStudy.startingChapter);
+  const recent = (chapterStudy.recent || []).slice();
+  const recentHtml = recent.length
+    ? recent.map((r, i) => '<button type="button" class="sw-recent" data-book="' + escapeHtml(r.bookId) + '" data-ch="' + r.chapter + '">' + escapeHtml(chapterStudyLabelShort(r.bookId, r.chapter)) + '</button>').join('')
+    : '<p class="sw-none">No other chapters yet.</p>';
+  const otBooks = books.filter((b) => (b.testament || '').toUpperCase() === 'OT');
+  const ntBooks = books.filter((b) => (b.testament || '').toUpperCase() === 'NT');
+  function bookButtons(list) {
+    return list.map((b) => '<button type="button" class="sw-book" data-book="' + escapeHtml(b.id) + '">' + escapeHtml(b.name) + '</button>').join('');
+  }
+  const overlay = showOverlay(
+    '<div class="panel sw-panel">' +
+      '<div class="search-header-top">' +
+        '<h2 class="search-title" style="margin:0">Switch Chapter</h2>' +
+        '<button type="button" class="close search-close" id="sw-close" aria-label="Close">×</button>' +
+      '</div>' +
+      '<div class="sw-section">' +
+        '<p class="sw-label">Starting chapter</p>' +
+        '<button type="button" id="sw-start" class="sw-start">' + escapeHtml(startLabel) + '</button>' +
+      '</div>' +
+      '<div class="sw-section">' +
+        '<p class="sw-label">Recent</p>' +
+        '<div class="sw-recent-row">' + recentHtml + '</div>' +
+      '</div>' +
+      '<div class="sw-section">' +
+        '<p class="sw-label">New chapter</p>' +
+        '<div class="sw-test">' +
+          '<button type="button" class="sw-test-btn is-on" data-test="OT">Old Testament</button>' +
+          '<button type="button" class="sw-test-btn" data-test="NT">New Testament</button>' +
+        '</div>' +
+        '<div id="sw-books" class="sw-books">' + bookButtons(otBooks) + '</div>' +
+        '<div id="sw-chapters" class="sw-chapters" hidden></div>' +
+      '</div>' +
+      '<div class="sw-actions">' +
+        '<button type="button" id="sw-go" disabled>Open this chapter</button>' +
+        '<button type="button" id="sw-cancel" class="quiet">Cancel</button>' +
+      '</div>' +
+    '</div>',
+    { center: true }
+  );
+  let pickedBook = null;
+  let pickedChapter = null;
+  function setGo() {
+    const go = overlay.querySelector('#sw-go');
+    if (go) go.disabled = !(pickedBook && pickedChapter);
+  }
+  function showBooks(test) {
+    const list = test === 'NT' ? ntBooks : otBooks;
+    const box = overlay.querySelector('#sw-books');
+    if (box) box.innerHTML = bookButtons(list);
+    const chBox = overlay.querySelector('#sw-chapters');
+    if (chBox) { chBox.innerHTML = ''; chBox.hidden = true; }
+    pickedBook = null;
+    pickedChapter = null;
+    setGo();
+    wireBooks();
+  }
+  function wireBooks() {
+    overlay.querySelectorAll('.sw-book').forEach((btn) => {
+      btn.onclick = () => {
+        pickedBook = btn.dataset.book;
+        const book = books.find((b) => b.id === pickedBook);
+        const chBox = overlay.querySelector('#sw-chapters');
+        if (book && chBox) {
+          const chs = (book.chapters || []).map((c) => Number(c.number)).filter(Boolean).sort((a, b) => a - b);
+          chBox.innerHTML = chs.map((n) => '<button type="button" class="sw-ch" data-ch="' + n + '">' + n + '</button>').join('');
+          chBox.hidden = false;
+          chBox.querySelectorAll('.sw-ch').forEach((cb) => {
+            cb.onclick = () => {
+              pickedChapter = Number(cb.dataset.ch);
+              chBox.querySelectorAll('.sw-ch').forEach((x) => x.classList.toggle('is-on', x === cb));
+              setGo();
+            };
+          });
+        }
+        overlay.querySelectorAll('.sw-book').forEach((x) => x.classList.toggle('is-on', x === btn));
+        setGo();
+      };
+    });
+  }
+  wireBooks();
+  overlay.querySelectorAll('.sw-test-btn').forEach((btn) => {
+    btn.onclick = () => {
+      overlay.querySelectorAll('.sw-test-btn').forEach((x) => x.classList.toggle('is-on', x === btn));
+      showBooks(btn.dataset.test);
+    };
+  });
+  function closeSw() { closeOverlay(overlay); }
+  overlay.querySelector('#sw-close').onclick = closeSw;
+  overlay.querySelector('#sw-cancel').onclick = closeSw;
+  overlay.addEventListener('click', (e) => { if (e.target === overlay) closeSw(); });
+  overlay.querySelector('#sw-start').onclick = async () => {
+    closeSw();
+    await applyChapterStudySwitch(studyOverlay, chapterStudy.startingBookId, chapterStudy.startingChapter);
+  };
+  overlay.querySelectorAll('.sw-recent').forEach((btn) => {
+    btn.onclick = async () => {
+      closeSw();
+      await applyChapterStudySwitch(studyOverlay, btn.dataset.book, Number(btn.dataset.ch));
+    };
+  });
+  overlay.querySelector('#sw-go').onclick = async () => {
+    if (!pickedBook || !pickedChapter) return;
+    closeSw();
+    await applyChapterStudySwitch(studyOverlay, pickedBook, pickedChapter);
+  };
+}
+
+/** From a verse Tools button: open Chapter study for this chapter, starting at this verse. */
+async function openChapterStudyFromVerse(key) {
+  const parsed = key ? bible.parseKey(key) : null;
+  if (parsed && parsed.bookId && parsed.chapter &&
+      (parsed.bookId !== currentBookId || Number(parsed.chapter) !== Number(currentChapter))) {
+    try { await renderChapter(parsed.bookId, parsed.chapter, { scrollToKey: key }); } catch (_) {}
+  }
+  await openChapterStudy(key);
+}
+
+async function openChapterStudy(startKey) {
+  const book = books.find((b) => b.id === currentBookId);
+  if (!book) {
+    showAppStatus('Open a chapter first.', 'fail');
+    return;
+  }
+  const ch = (book.chapters || []).find((c) => Number(c.number) === Number(currentChapter));
+  if (!ch || !(ch.verses || []).length) {
+    showAppStatus('This chapter has no verses.', 'fail');
+    return;
+  }
+  let verse = Number(ch.verses[0].number) || 1;
+  const prefer = startKey ? bible.parseKey(startKey) : null;
+  if (prefer && prefer.bookId === book.id && Number(prefer.chapter) === Number(currentChapter) && prefer.verse) {
+    verse = Number(prefer.verse);
+  } else {
+    const onScreen = verseOnScreenKey();
+    const parsed = onScreen ? bible.parseKey(onScreen) : null;
+    if (parsed && parsed.bookId === book.id && Number(parsed.chapter) === Number(currentChapter) && parsed.verse) {
+      verse = Number(parsed.verse);
+    }
+  }
+  chapterStudy = {
+    bookId: book.id,
+    chapter: Number(currentChapter),
+    verse,
+    view: 'verses',
+    noteMap: null,
+    summaryLoaded: null,
+    summaryDraft: null,
+    summaryDirty: false,
+    startingBookId: book.id,
+    startingChapter: Number(currentChapter),
+    recent: []
+  };
+  const overlay = showOverlay(
+    '<div class="panel cs-panel">' +
+      '<div class="cs-float">' +
+        '<div class="search-header-top">' +
+          '<h2 class="search-title" style="margin:0">Chapter study · ' + escapeHtml(book.name + ' ' + currentChapter) + '</h2>' +
+          '<button type="button" class="close search-close" id="cs-close" aria-label="Close">×</button>' +
+        '</div>' +
+        '<div class="cs-map-row">' +
+          '<button type="button" id="cs-show-map">Open map</button>' +
+          '<button type="button" id="cs-switch-chapter">Switch Chapter</button>' +
+        '</div>' +
+        '<div class="cs-tabs">' +
+          '<button type="button" class="cs-tab" data-view="verses">Verses</button>' +
+          '<button type="button" class="cs-tab" data-view="notes">Verse notes</button>' +
+          '<button type="button" class="cs-tab" data-view="summary">Chapter summary</button>' +
+          '<button type="button" class="cs-tab" data-view="images">Images</button>' +
+        '</div>' +
+        '<div id="cs-view-label" class="cs-view-label">Verses</div>' +
+        '<div class="cs-step">' +
+          '<button type="button" id="cs-prev">Prev verse</button>' +
+          '<button type="button" id="cs-first" title="Jump to first verse">First</button>' +
+          '<select id="cs-verse-select" class="cs-verse-select" aria-label="Select verse"></select>' +
+          '<button type="button" id="cs-last" title="Jump to last verse">Last</button>' +
+          '<button type="button" id="cs-prev-note" title="Previous verse with a note">▲</button>' +
+          '<button type="button" id="cs-next">Next verse</button>' +
+          '<button type="button" id="cs-next-note" title="Next verse with a note">▼</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="cs-scroll">' +
+        '<p id="cs-strip" class="cs-strip"></p>' +
+        '<div id="cs-body"></div>' +
+      '</div>' +
+    '</div>',
+    { center: true }
+  );
+  overlay.addEventListener('click', (e) => {
+    if (e.target === overlay) {
+      e.stopImmediatePropagation();
+      leaveChapterStudy(overlay);
+    }
+  }, true);
+  $('#cs-close', overlay).onclick = () => leaveChapterStudy(overlay);
+  const csMapBtn = $('#cs-show-map', overlay);
+  if (csMapBtn) csMapBtn.onclick = () => restoreActiveMap();
+  const csSwitchBtn = $('#cs-switch-chapter', overlay);
+  if (csSwitchBtn) csSwitchBtn.onclick = () => openSwitchChapter(overlay);
+  overlay.querySelectorAll('.cs-tab').forEach((tab) => {
+    tab.onclick = () => switchChapterStudyView(overlay, tab.dataset.view);
+  });
+  $('#cs-prev', overlay).onclick = () => stepChapterStudyVerse(overlay, -1);
+  $('#cs-next', overlay).onclick = () => stepChapterStudyVerse(overlay, 1);
+  const prevNoteBtn = $('#cs-prev-note', overlay);
+  if (prevNoteBtn) prevNoteBtn.onclick = () => stepChapterStudyNote(overlay, -1);
+  const nextNoteBtn = $('#cs-next-note', overlay);
+  if (nextNoteBtn) nextNoteBtn.onclick = () => stepChapterStudyNote(overlay, 1);
+  const verseSelect = $('#cs-verse-select', overlay);
+  const versesForSelect = chapterStudyVerses();
+  if (verseSelect && versesForSelect.length) {
+    verseSelect.innerHTML = versesForSelect.map((v) => {
+      const n = Number(v.number);
+      return '<option value="' + n + '">' + n + '</option>';
+    }).join('');
+    verseSelect.value = String(chapterStudy.verse);
+    verseSelect.onchange = () => {
+      const num = Number(verseSelect.value);
+      if (num) setChapterStudyVerse(overlay, num);
+    };
+  }
+  const firstBtn = $('#cs-first', overlay);
+  if (firstBtn) firstBtn.onclick = () => {
+    const vs = chapterStudyVerses();
+    if (vs.length) setChapterStudyVerse(overlay, Number(vs[0].number));
+  };
+  const lastBtn = $('#cs-last', overlay);
+  if (lastBtn) lastBtn.onclick = () => {
+    const vs = chapterStudyVerses();
+    if (vs.length) setChapterStudyVerse(overlay, Number(vs[vs.length - 1].number));
+  };
+  await ensureChapterStudyHighlights(true);
+  paintChapterStudyStrip(overlay);
+  await paintChapterStudyBody(overlay);
+}
+
+function stepChapterStudyVerse(overlay, dir) {
+  const verses = chapterStudyVerses();
+  if (!verses.length || !chapterStudy) return;
+  const nums = verses.map((v) => Number(v.number));
+  let idx = nums.indexOf(Number(chapterStudy.verse));
+  if (idx < 0) idx = 0;
+  const next = idx + dir;
+  if (next < 0 || next >= nums.length) {
+    showAppStatus(next < 0 ? 'First verse of this chapter.' : 'Last verse of this chapter.', 'ok');
+    return;
+  }
+  setChapterStudyVerse(overlay, nums[next]);
+}
+
+async function stepChapterStudyNote(overlay, dir) {
+  const verses = chapterStudyVerses();
+  if (!verses.length || !chapterStudy) return;
+  if (!chapterStudy.noteMap) {
+    try { chapterStudy.noteMap = await loadChapterStudyNoteMap(); } catch (_) { chapterStudy.noteMap = {}; }
+  }
+  // Prefer live textarea values when present (unsaved edits).
+  const live = {};
+  if (overlay) {
+    overlay.querySelectorAll('textarea.cs-note').forEach((box) => {
+      if (box.dataset.key) live[box.dataset.key] = box.value || '';
+    });
+  }
+  const nums = verses.map((v) => Number(v.number));
+  let idx = nums.indexOf(Number(chapterStudy.verse));
+  if (idx < 0) idx = 0;
+  let found = -1;
+  for (let i = idx + dir; i >= 0 && i < nums.length; i += dir) {
+    const key = chapterStudyKey(nums[i]);
+    const text = (live[key] != null ? live[key] : ((chapterStudy.noteMap && chapterStudy.noteMap[key] && chapterStudy.noteMap[key].text) || '')).trim();
+    if (text) {
+      found = i;
+      break;
+    }
+  }
+  if (found < 0) {
+    showAppStatus(dir < 0 ? 'No earlier note in this chapter.' : 'No later note in this chapter.', 'ok');
+    return;
+  }
+  setChapterStudyVerse(overlay, nums[found]);
+}
+
 function openMenu() {
   const overlay = showOverlay(`
     <div class="panel">
@@ -6417,7 +10616,9 @@ function openMenu() {
         <button type="button" class="close" style="float:none;min-width:52px;min-height:52px;font-size:1.5rem">×</button>
       </div>
       <button type="button" id="menu-notes" style="width:100%;margin-bottom:0.5rem;min-height:52px">Verse notes</button>
+      <button type="button" id="menu-chapter-study" style="width:100%;margin-bottom:0.5rem;min-height:52px">Chapter study</button>
       <button type="button" id="menu-general-notes" style="width:100%;margin-bottom:0.5rem;min-height:52px">General notes</button>
+      <button type="button" id="menu-measures" style="width:100%;margin-bottom:0.5rem;min-height:52px">Biblical measures</button>
       <button type="button" id="menu-summary-notes" style="width:100%;margin-bottom:0.5rem;min-height:52px">Summary notes</button>
       <button type="button" id="menu-book-summary" style="width:100%;margin-bottom:0.5rem;min-height:52px">Book summary</button>
       <button type="button" id="menu-print-copy" style="width:100%;margin-bottom:0.5rem;min-height:52px">Print or copy</button>
@@ -6441,7 +10642,9 @@ function openMenu() {
   `);
   $('.close', overlay).onclick = () => closeOverlay(overlay);
   $('#menu-notes', overlay).onclick = () => { closeOverlay(overlay); openNotesList(); };
+  $('#menu-chapter-study', overlay).onclick = () => { closeOverlay(overlay); openChapterStudy(); };
   $('#menu-general-notes', overlay).onclick = () => { closeOverlay(overlay); openGeneralNotesList(); };
+  $('#menu-measures', overlay).onclick = () => { closeOverlay(overlay); openBiblicalMeasures(); };
   $('#menu-summary-notes', overlay).onclick = () => { closeOverlay(overlay); openSummaryNotesList(); };
   $('#menu-book-summary', overlay).onclick = () => { closeOverlay(overlay); openBookSummary(); };
   $('#menu-print-copy', overlay).onclick = () => { closeOverlay(overlay); openPrintCopyMenu(); };
@@ -6553,6 +10756,220 @@ function openImport() {
       alert('Import failed: ' + (err.message || err) + '\n\nYour existing books and notes are unchanged.');
     }
   };
+}
+
+
+// ---------- Biblical measures converter (length + weight) ----------
+function openBiblicalMeasures() {
+  const UNITS = [
+    // Length
+    { id: 'cubit_common', name: 'Cubit (common)', type: 'length', inches: 18, note: 'Common cubit ≈18 in (45.7 cm). From elbow to fingertip. Siloam tunnel suggests ~17.5 in. Used for most building and height descriptions (Noah’s ark, tabernacle, Goliath).' },
+    { id: 'cubit_long', name: 'Cubit (long / royal)', type: 'length', inches: 20.4, note: 'Long or royal cubit ≈20.4 in (51.8 cm). Common cubit + one handbreadth (Ezek 40:5). Often used for temple and royal construction.' },
+    { id: 'span', name: 'Span', type: 'length', inches: 9, note: 'Span ≈9 in (half a common cubit). Thumb to little finger outstretched. Used for smaller measurements (e.g., breastplate, Goliath’s height “and a span”).' },
+    { id: 'handbreadth', name: 'Handbreadth', type: 'length', inches: 3, note: 'Handbreadth ≈3 in (width of four fingers). ≈1/6 cubit. Used for table borders, wall thicknesses, etc.' },
+    { id: 'finger', name: 'Finger / Fingerbreadth', type: 'length', inches: 0.75, note: 'Fingerbreadth ≈0.75 in. Smallest common length unit (Jer 52:21).' },
+    { id: 'reed', name: 'Reed', type: 'length', inches: 108, note: 'Reed ≈9 ft (6 common cubits). Ezekiel’s measuring reed is 6 long cubits. Used for larger architectural measurements.' },
+    { id: 'fathom', name: 'Fathom', type: 'length', inches: 72, note: 'Fathom ≈6 ft (outstretched arms). NT measure of depth (Acts 27:28).' },
+    { id: 'stadion', name: 'Stadion / Furlong', type: 'length', inches: 7284, note: 'Stadion ≈607 ft (185 m). Greek length; KJV often translates as “furlong.”' },
+    { id: 'mile_roman', name: 'Roman mile', type: 'length', inches: 58320, note: 'Roman mile ≈4,860 ft (1.48 km). NT “mile” (Matt 5:41).' },
+    { id: 'sabbath', name: "Sabbath day's journey", type: 'length', inches: 36000, note: 'Sabbath day’s journey ≈2,000 common cubits ≈3,000 ft (≈0.57 mi). Traditional maximum travel distance on the Sabbath (Acts 1:12).' },
+    { id: 'days_journey', name: "Day's journey", type: 'length', inches: 1267200, note: 'Approximate day’s journey ≈20–25 miles (often taken as ~20 mi / 32 km for estimation). Varies by terrain and mode of travel.' },
+
+    // Weight
+    { id: 'gerah', name: 'Gerah (1/20 shekel)', type: 'weight', grams: 0.5665, note: 'Gerah = 1/20 shekel ≈0.57 g. Smallest standard weight unit (Ex 30:13).' },
+    { id: 'beka', name: 'Beka (½ shekel)', type: 'weight', grams: 5.665, note: 'Beka = half shekel ≈5.7 g. Used for temple tax and jewelry (Ex 38:26; Gen 24:22).' },
+    { id: 'pim', name: 'Pim (≈⅔ shekel)', type: 'weight', grams: 7.55, note: 'Pim ≈⅔ shekel ≈7.6 g. Appears in 1 Sam 13:21 (price of sharpening). Archaeological weights confirm the value.' },
+    { id: 'shekel', name: 'Shekel', type: 'weight', grams: 11.33, note: 'Shekel ≈11.33 g (Judahite archaeological standard). Basic weight unit. Sanctuary shekel is the reference for many calculations (Ex 30:13).' },
+    { id: 'mina', name: 'Mina (50 shekels)', type: 'weight', grams: 566.5, note: 'Mina = 50 shekels ≈0.57 kg (most OT contexts). Ezekiel 45:12 uses 60 shekels. Greek/NT mina is larger.' },
+    { id: 'talent', name: 'Talent (3,000 shekels)', type: 'weight', grams: 33990, note: 'Talent = 60 minas = 3,000 shekels ≈34 kg (≈75 lb). Largest common weight unit for gold, silver, and bulk goods.' },
+    { id: 'litra', name: 'Litra / Pound (NT)', type: 'weight', grams: 340, note: 'Litra (Roman pound) ≈340 g (≈12 oz). NT unit (John 12:3; 19:39).' },
+
+    // Volume – dry
+    { id: 'kab', name: 'Kab / Cab', type: 'volume', liters: 1.2, note: 'Kab ≈1.2 L (≈1.3 dry qt). Small dry measure (2 Kgs 6:25).' },
+    { id: 'omer', name: 'Omer', type: 'volume', liters: 2.2, note: 'Omer = 1/10 ephah ≈2.2 L (≈2 dry qt). Explicitly defined (Ex 16:36).' },
+    { id: 'seah', name: 'Seah', type: 'volume', liters: 7.3, note: 'Seah = 1/3 ephah ≈7.3 L (≈7 dry qt). Used for flour and grain (Gen 18:6).' },
+    { id: 'ephah', name: 'Ephah', type: 'volume', liters: 22, note: 'Ephah ≈22 L (≈5.8 US gal / 20 dry qt). Standard dry measure equal to the bath (Ezek 45:11).' },
+    { id: 'lethech', name: 'Lethech', type: 'volume', liters: 110, note: 'Lethech = 5 ephahs ≈110 L (half a homer). Rare unit (Hos 3:2).' },
+    { id: 'homer', name: 'Homer / Cor (dry)', type: 'volume', liters: 220, note: 'Homer (or cor) = 10 ephahs ≈220 L (≈6.25 US bushels). Largest common dry measure.' },
+
+    // Volume – liquid
+    { id: 'log', name: 'Log', type: 'volume', liters: 0.3, note: 'Log ≈0.3 L (≈0.63 US pt). Smallest liquid measure (Lev 14:10).' },
+    { id: 'hin', name: 'Hin', type: 'volume', liters: 3.7, note: 'Hin = 1/6 bath ≈3.7 L (≈1 US gal). Used for oil and wine in offerings (Ex 29:40).' },
+    { id: 'bath', name: 'Bath', type: 'volume', liters: 22, note: 'Bath ≈22 L (≈5.8 US gal). Liquid equivalent of the ephah (Ezek 45:11). For the molten sea: 1 Kings 7:26 gives ordinary contents (2,000 baths); 2 Chronicles 4:5 gives full capacity to the brim (3,000 baths).' },
+    { id: 'cor_liquid', name: 'Cor / Homer (liquid)', type: 'volume', liters: 220, note: 'Cor (or homer) = 10 baths ≈220 L. Large liquid measure.' },
+    { id: 'metretes', name: 'Metretes / Firkin (NT)', type: 'volume', liters: 39, note: 'Metretes ≈39 L (≈10.3 US gal). NT unit (John 2:6 – the waterpots at Cana).' },
+
+    // Counting term (KJV English)
+    { id: 'score', name: 'Score', type: 'count', factor: 20, note: 'Score = 20. KJV English counting term (not a Hebrew/Greek weight or length unit). “Sixscore” = 120, “threescore” = 60, “fourscore” = 80. Used for ages, quantities, and talents (e.g., 1 Kings 9:14 “sixscore talents”).' }
+  ];
+
+  const overlay = showOverlay(`
+    <div class="panel" style="max-width:480px">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.6rem">
+        <h2 style="margin:0;border:none;padding:0">Biblical measures</h2>
+        <button type="button" class="close" style="float:none;min-width:52px;min-height:52px;font-size:1.5rem">×</button>
+      </div>
+      <p style="margin:0 0 0.8rem;font-size:0.9em;color:var(--text-dim);line-height:1.4">
+        Approximate modern equivalents for biblical length, weight, and volume units. Absolute values varied by time and place; the figures used here are common scholarly/archaeological estimates. “Score” is a KJV English counting term (= 20), not an ancient weight or length unit.
+      </p>
+      <label style="display:block;font-size:0.9em;color:var(--text-dim);margin-bottom:0.3rem">Unit</label>
+      <select id="measure-unit" class="search-box" style="margin-bottom:0.8rem;width:100%;min-height:48px">
+        ${UNITS.map(u => '<option value="' + u.id + '">' + escapeHtml(u.name) + '</option>').join('')}
+      </select>
+      <label style="display:block;font-size:0.9em;color:var(--text-dim);margin-bottom:0.3rem">Quantity</label>
+      <input type="number" id="measure-input" class="search-box" inputmode="decimal" step="any" min="0" placeholder="e.g. 60" style="margin-bottom:0.8rem" autocomplete="off">
+      <div id="measure-result" style="background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);padding:0.9rem 1rem;line-height:1.55;min-height:10rem;font-size:0.95em">
+        Select a unit and enter a quantity.
+      </div>
+      <div style="display:flex;gap:0.5rem;margin-top:0.8rem">
+        <button type="button" id="measure-copy" style="flex:1;min-height:48px">Copy results</button>
+        <button type="button" id="measure-clear" style="flex:1;min-height:48px">Clear</button>
+      </div>
+    </div>
+  `);
+
+  const close = () => closeOverlay(overlay);
+  $('.close', overlay).onclick = close;
+
+  const unitSel = $('#measure-unit', overlay);
+  const input = $('#measure-input', overlay);
+  const result = $('#measure-result', overlay);
+
+  function fmt(v, d) {
+    if (!isFinite(v)) return '—';
+    const n = Math.round(v * Math.pow(10, d)) / Math.pow(10, d);
+    return n.toFixed(d).replace(/\.?0+$/, '') || '0';
+  }
+
+  function update() {
+    const unitId = unitSel.value;
+    const unit = UNITS.find(u => u.id === unitId) || UNITS[0];
+    const raw = (input.value || '').trim();
+    if (!raw) {
+      result.innerHTML = 'Enter a quantity.';
+      return;
+    }
+    const n = parseFloat(raw);
+    if (!isFinite(n) || n < 0) {
+      result.innerHTML = 'Enter a valid non-negative number.';
+      return;
+    }
+
+    let html = '<div><strong>' + escapeHtml(String(n)) + ' ' + escapeHtml(unit.name.toLowerCase()) + (n === 1 ? '' : 's') + '</strong></div>';
+    html += '<div style="margin-top:0.35rem;font-size:0.88em;color:var(--text-dim)">' + escapeHtml(unit.note) + '</div>';
+
+    let plain = n + ' ' + unit.name + (n === 1 ? '' : 's') + '\n' + unit.note + '\n\n';
+
+    if (unit.type === 'length') {
+      const totalInches = n * unit.inches;
+      const feet = totalInches / 12;
+      const yards = feet / 3;
+      const miles = feet / 5280;
+      const meters = totalInches * 0.0254;
+      const cm = meters * 100;
+
+      const wholeFeet = Math.floor(feet);
+      const remInches = totalInches - wholeFeet * 12;
+
+      html += '<div style="margin-top:0.6rem">Inches: ' + fmt(totalInches, 2) + ' in</div>';
+      html += '<div>Feet: ' + fmt(feet, 2) + ' ft';
+      if (wholeFeet > 0 || remInches > 0.05) {
+        html += '  (' + wholeFeet + ' ft ' + fmt(remInches, 1) + ' in)';
+      }
+      html += '</div>';
+      html += '<div>Yards: ' + fmt(yards, 2) + ' yd</div>';
+      if (miles >= 0.01) html += '<div>Miles: ' + fmt(miles, 3) + ' mi</div>';
+      html += '<div>Meters: ' + fmt(meters, 2) + ' m</div>';
+      html += '<div>Centimeters: ' + fmt(cm, 1) + ' cm</div>';
+
+      plain += 'Inches: ' + fmt(totalInches, 2) + ' in\n';
+      plain += 'Feet: ' + fmt(feet, 2) + ' ft';
+      if (wholeFeet > 0 || remInches > 0.05) plain += ' (' + wholeFeet + ' ft ' + fmt(remInches, 1) + ' in)';
+      plain += '\n';
+      plain += 'Yards: ' + fmt(yards, 2) + ' yd\n';
+      if (miles >= 0.01) plain += 'Miles: ' + fmt(miles, 3) + ' mi\n';
+      plain += 'Meters: ' + fmt(meters, 2) + ' m\n';
+      plain += 'Centimeters: ' + fmt(cm, 1) + ' cm\n';
+    } else if (unit.type === 'weight') {
+      const grams = n * unit.grams;
+      const ounces = grams / 28.349523125;
+      const pounds = ounces / 16;
+      const wholePounds = Math.floor(pounds);
+      const remOunces = ounces - wholePounds * 16;
+      const kg = grams / 1000;
+
+      html += '<div style="margin-top:0.6rem">Grams: ' + fmt(grams, 2) + ' g</div>';
+      html += '<div>Ounces: ' + fmt(ounces, 3) + ' oz</div>';
+      html += '<div>Pounds: ' + fmt(pounds, 4) + ' lb</div>';
+      if (wholePounds > 0) {
+        html += '<div>Combination: ' + wholePounds + ' lb ' + fmt(remOunces, 2) + ' oz</div>';
+      }
+      if (kg >= 0.1) html += '<div>Kilograms: ' + fmt(kg, 3) + ' kg</div>';
+
+      plain += 'Grams: ' + fmt(grams, 2) + ' g\n';
+      plain += 'Ounces: ' + fmt(ounces, 3) + ' oz\n';
+      plain += 'Pounds: ' + fmt(pounds, 4) + ' lb\n';
+      if (wholePounds > 0) plain += 'Combination: ' + wholePounds + ' lb ' + fmt(remOunces, 2) + ' oz\n';
+      if (kg >= 0.1) plain += 'Kilograms: ' + fmt(kg, 3) + ' kg\n';
+    } else if (unit.type === 'volume') {
+      const liters = n * unit.liters;
+      const usGal = liters / 3.785411784;
+      const impGal = liters / 4.54609;
+      const ml = liters * 1000;
+
+      html += '<div style="margin-top:0.6rem">Liters: ' + fmt(liters, 1) + ' L</div>';
+      html += '<div>US gallons: ' + fmt(usGal, 1) + ' gal</div>';
+      html += '<div>Imperial gallons: ' + fmt(impGal, 1) + ' gal</div>';
+      html += '<div>Milliliters: ' + fmt(ml, 0) + ' mL</div>';
+
+      plain += 'Liters: ' + fmt(liters, 1) + ' L\n';
+      plain += 'US gallons: ' + fmt(usGal, 1) + ' gal\n';
+      plain += 'Imperial gallons: ' + fmt(impGal, 1) + ' gal\n';
+      plain += 'Milliliters: ' + fmt(ml, 0) + ' mL\n';
+    } else if (unit.type === 'count') {
+      const total = n * unit.factor;
+      html += '<div style="margin-top:0.6rem"><strong>Equals: ' + fmt(total, 0) + '</strong></div>';
+      html += '<div style="font-size:0.9em;color:var(--text-dim);margin-top:0.3rem">Useful for KJV phrases such as “sixscore talents” (= 120 talents).</div>';
+      plain += 'Equals: ' + fmt(total, 0) + '\n';
+      plain += 'Useful for KJV phrases such as “sixscore talents” (= 120 talents).\n';
+    }
+
+    result.innerHTML = html;
+    result.dataset.plain = plain.trim();
+  }
+
+  unitSel.onchange = update;
+  input.oninput = update;
+  input.onkeyup = update;
+
+  $('#measure-clear', overlay).onclick = () => {
+    input.value = '';
+    update();
+    input.focus();
+  };
+
+  $('#measure-copy', overlay).onclick = () => {
+    const text = result.dataset.plain || '';
+    if (!text) {
+      alert('Enter a quantity first.');
+      return;
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(() => {
+        const btn = $('#measure-copy', overlay);
+        const orig = btn.textContent;
+        btn.textContent = 'Copied!';
+        setTimeout(() => { btn.textContent = orig; }, 1500);
+      }).catch(() => {
+        alert('Could not copy. Select the results and copy manually.');
+      });
+    } else {
+      alert('Clipboard not available. Select the results and copy manually.');
+    }
+  };
+
+  setTimeout(() => { if (input) input.focus(); }, 80);
+  update();
 }
 
 function openSettings() {
@@ -6689,63 +11106,74 @@ async function openDictionary(prefill) {
         <h2 style="margin:0;border:none;padding:0">Dictionary</h2>
         <button type="button" class="close" style="float:none;min-width:52px;min-height:52px;font-size:1.5rem">×</button>
       </div>
-      ${hasLex
-        ? `<p style="font-size:0.9em;color:var(--text-dim);margin-bottom:0.6rem">${pack.name || "Strong's"} · ${pack.entryCount || ''} entries<br>Search a word (e.g. love) or number (H1, G26)</p>
-           <input type="search" id="dict-q" placeholder="Word or Strong's number"
-             style="width:100%;padding:0.7rem;font-size:1.05rem;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);min-height:48px"
-             value="${escapeHtml(prefill || '')}">
-           <button type="button" id="dict-go" style="width:100%;margin-top:0.5rem;min-height:48px;background:var(--accent);color:#111;font-weight:600">Search</button>
-           <div id="dict-results" style="margin-top:1rem"></div>
-           <p style="margin-top:1rem;font-size:0.8em;color:var(--text-dim)">${escapeHtml(pack.attribution || '')}</p>`
-        : `<p style="line-height:1.55;margin-bottom:1rem">No dictionary installed yet.</p>
-           <p style="line-height:1.55;margin-bottom:1rem">Install the free <strong>Strong's</strong> pack (Hebrew &amp; Greek word meanings):</p>
-           <p style="line-height:1.55;margin-bottom:1rem">Menu → <strong>Import Dictionary (Strong's)</strong> → choose the lexicon file.</p>
-           <button type="button" id="dict-import-now" style="width:100%;min-height:52px">Import Dictionary now</button>`}
+      <div style="display:flex;gap:0.4rem;margin-bottom:0.6rem;flex-wrap:wrap">
+        <button type="button" class="dict-tab" data-lex="strongs" style="flex:1;min-height:44px;font-weight:700">Strong\'s</button>
+        <button type="button" class="dict-tab" data-lex="bdb" style="flex:1;min-height:44px">BDB</button>
+        <button type="button" class="dict-tab" data-lex="thayer" style="flex:1;min-height:44px">Thayer\'s</button>
+      </div>
+      <input type="search" id="dict-q" placeholder="Word or number (H1, G26)"
+        style="width:100%;padding:0.7rem;font-size:1.05rem;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);min-height:48px"
+        value="${escapeHtml(prefill || '')}">
+      <button type="button" id="dict-go" style="width:100%;margin-top:0.5rem;min-height:48px;background:var(--accent);color:#111;font-weight:600">Search</button>
+      <div id="dict-results" style="margin-top:1rem"></div>
+      <p id="dict-note" style="margin-top:0.8rem;font-size:0.85em;color:var(--text-dim)"></p>
     </div>
   `);
   $('.close', overlay).onclick = () => closeOverlay(overlay);
 
-  if (!hasLex) {
-    $('#dict-import-now', overlay).onclick = () => { closeOverlay(overlay); openImportLexicon(); };
-    return;
+
+  let currentLex = 'strongs';
+  const tabs = overlay.querySelectorAll('.dict-tab');
+  function setTab(lex) {
+    currentLex = lex;
+    tabs.forEach(t => {
+      const on = t.dataset.lex === lex;
+      t.style.fontWeight = on ? '700' : '400';
+      t.style.background = on ? 'var(--accent)' : '';
+      t.style.color = on ? '#111' : '';
+    });
+    const note = $('#dict-note', overlay);
+    if (note) note.textContent = lex === 'bdb' ? 'Brown-Driver-Briggs Hebrew Lexicon (public domain)'
+      : lex === 'thayer' ? "Thayer's Greek-English Lexicon (public domain)"
+      : "Strong's Hebrew & Greek (1890)";
   }
+  tabs.forEach(t => t.onclick = () => setTab(t.dataset.lex));
+  setTab('strongs');
 
   async function runSearch() {
-    const q = $('#dict-q', overlay).value.trim();
+    const q = ($('#dict-q', overlay).value || '').trim();
     const box = $('#dict-results', overlay);
     if (!q) { box.innerHTML = ''; return; }
+    lastDictTerm = q;
+    try { sessionStorage.setItem('kjv-last-dict', JSON.stringify(lastDictTerm)); } catch (_) {}
+    updateLeftPills();
     box.innerHTML = '<p style="color:var(--text-dim)">Searching…</p>';
-    const hits = await storage.searchLexicon(q);
-    if (!hits.length) {
-      box.innerHTML = '<p style="color:var(--text-dim)">No matches.</p>';
-      return;
+    let html = '';
+    const upper = q.toUpperCase();
+    if (currentLex === 'bdb') {
+      const data = await loadBDB();
+      let key = upper.startsWith('H') ? upper : ('H' + upper.replace(/\D/g,''));
+      const hit = data[key];
+      html = hit ? '<div style="line-height:1.5;white-space:pre-wrap">' + escapeHtml(hit) + '</div>' : '<p style="color:var(--text-dim)">No BDB entry. Try a number like H430.</p>';
+    } else if (currentLex === 'thayer') {
+      const data = await loadThayer();
+      let key = upper.startsWith('G') ? upper : ('G' + upper.replace(/\D/g,''));
+      const hit = data[key];
+      html = hit ? '<div style="line-height:1.5;white-space:pre-wrap">' + escapeHtml(hit) + '</div>' : '<p style="color:var(--text-dim)">No Thayer entry. Try a number like G26.</p>';
+    } else {
+      const packs = await loadStrongsPacks();
+      const gloss = packs.gloss || {};
+      const hit = gloss[upper] || gloss[upper.replace(/^H|^G/,'')];
+      const text = typeof hit === 'string' ? hit : (hit && (hit.gloss || hit.def || hit.kjv_def)) || '';
+      html = text ? '<div><strong>' + escapeHtml(upper) + '</strong><br>' + escapeHtml(text) + '</div>' : '<p style="color:var(--text-dim)">No Strong\'s match. Try H430 or G26.</p>';
     }
-    box.innerHTML = hits.map(h => `
-      <div style="padding:0.75rem 0;border-bottom:1px solid var(--border)">
-        <div style="font-weight:600;color:var(--accent)">${escapeHtml(h.id)}
-          <span style="color:var(--text);font-weight:500"> ${escapeHtml(h.lemma || '')}</span>
-          <span style="color:var(--text-dim);font-weight:400;font-size:0.9em"> ${escapeHtml(h.xlit || '')}</span>
-        </div>
-        ${h.pron ? `<div style="font-size:0.9em;color:var(--text-dim)">${escapeHtml(h.pron)}</div>` : ''}
-        <div style="margin-top:0.35rem">${escapeHtml(h.gloss || '')}</div>
-        ${h.kjv ? `<div style="margin-top:0.25rem;font-size:0.9em;color:var(--text-dim)">KJV: ${escapeHtml(h.kjv)}</div>` : ''}
-      </div>
-    `).join('');
+    box.innerHTML = html;
   }
-
   $('#dict-go', overlay).onclick = runSearch;
-  $('#dict-q', overlay).addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') runSearch();
-  });
-  if (prefill) runSearch();
-  setTimeout(() => $('#dict-q', overlay).focus(), 100);
+  $('#dict-q', overlay).addEventListener('keydown', (e) => { if (e.key === 'Enter') runSearch(); });
+  if (prefill) setTimeout(runSearch, 40);
 }
 
-
-/** Load TSK cross-references for one book and merge into the stored pack.
- *  Tries (1) already-imported full pack, (2) fetch of ./crossrefs-kjv-tsk.json.
- *  Once loaded, data stays on the device.
- */
 async function loadCrossRefsForBook(bookId, bookName) {
   const prefix = bookId + '.';
   const existing = await storage.getTskPack();
@@ -7086,6 +11514,28 @@ function loadStrongsPacks() {
   return strongsPackPromise;
 }
 
+
+let bdbPromise = null;
+function loadBDB() {
+  if (!bdbPromise) {
+    bdbPromise = fetch('./bdb-clean.json').then(r => r.ok ? r.json() : {}).catch(() => ({}));
+  }
+  return bdbPromise;
+}
+let thayerPromise = null;
+function loadThayer() {
+  if (!thayerPromise) {
+    thayerPromise = fetch('./thayers.json').then(r => r.ok ? r.json() : {}).catch(() => ({}));
+  }
+  return thayerPromise;
+}
+async function fullerLexiconFor(id) {
+  if (!id) return '';
+  const isHeb = String(id).startsWith('H');
+  const data = isHeb ? await loadBDB() : await loadThayer();
+  return data[id] || '';
+}
+
 function wordIndexAt(text, start) {
   if (!Number.isFinite(start)) return -1;
   const re = /[A-Za-z][A-Za-z']*/g;
@@ -7250,6 +11700,19 @@ async function openWordStudy(word, verseKey, startOffset) {
       : `<button type="button" id="strong-mark-btn" class="strong-mark-btn">Mark this word</button>`)
     : '';
 
+  // Fuller lexicon (BDB for Hebrew, Thayer's for Greek)
+  let fullerBlock = '';
+  if (ids && ids.length) {
+    const fuller = await fullerLexiconFor(ids[0]);
+    if (fuller) {
+      const label = String(ids[0]).startsWith('H') ? "Brown-Driver-Briggs" : "Thayer's Greek Lexicon";
+      fullerBlock = `<div class="strongs-second" style="margin-top:0.8rem">
+        <p style="font-weight:600;margin:0 0 0.35rem">${escapeHtml(label)} · ${escapeHtml(ids[0])}</p>
+        <div style="line-height:1.5;white-space:pre-wrap">${escapeHtml(fuller)}</div>
+      </div>`;
+    }
+  }
+
   const overlay = showOverlay(`
     <div class="panel">
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.6rem">
@@ -7259,6 +11722,7 @@ async function openWordStudy(word, verseKey, startOffset) {
       ${englishBlock}
       ${listsBlock}
       ${strongsBlock}
+      ${fullerBlock}
       ${markHtml}
     </div>
   `);
@@ -7658,6 +12122,8 @@ async function openResearch() {
           style="background:${preferred === "places" ? "var(--accent)" : "var(--bg)"};color:${preferred === "places" ? "#111" : "var(--text)"}">Places</button>
         <button type="button" class="research-src" data-id="people"
           style="background:var(--bg);color:var(--text)">People</button>
+        <button type="button" class="research-src" data-id="prophecy"
+          style="background:var(--bg);color:var(--text)">Prophecy</button>
       </div>
       <div id="research-status" class="research-status">Loading…</div>
       <div id="research-body" class="research-body"></div>
@@ -7694,6 +12160,11 @@ async function openResearch() {
   function doClose() {
     persistCurrentScroll();
     closeOverlay(overlay);
+    if (resumeGeneralNote) {
+      const draft = resumeGeneralNote;
+      resumeGeneralNote = null;
+      openGeneralNoteEditor(draft);
+    }
   }
 
   if (closeBtn) {
@@ -7706,10 +12177,11 @@ async function openResearch() {
     closeBtn.addEventListener('touchend', onClose, { passive: false });
   }
 
-  // Backdrop tap: save first (showOverlay also closes on backdrop)
+  // Backdrop tap: save then close (and resume note if needed)
   overlay.addEventListener("click", (e) => {
     if (e.target === overlay) {
-      persistCurrentScroll();
+      e.stopImmediatePropagation();
+      doClose();
     }
   }, true);
 
@@ -7754,6 +12226,7 @@ async function openResearch() {
       </div>
       <div id="places-results" class="places-results"></div>
       <p class="theme-step">This chapter</p>
+      <button type="button" id="places-open-map" style="width:100%;margin:0 0 0.45rem;min-height:48px">Open map</button>
       <button type="button" id="places-picture">Chapter picture</button>
       <div id="places-chapter">Loading chapter places…</div>
       <div id="places-detail" class="places-detail" hidden></div>
@@ -7765,6 +12238,8 @@ async function openResearch() {
     const resultsEl = $("#places-results", overlay);
     const chapterEl = $("#places-chapter", overlay);
     const detailEl = $("#places-detail", overlay);
+    const openMapBtn = $("#places-open-map", overlay);
+    if (openMapBtn) openMapBtn.onclick = () => { closeOverlay(overlay); restoreActiveMap(); };
     const pictureBtn = $("#places-picture", overlay);
     if (pictureBtn) {
       if (!chapterPicture()) pictureBtn.setAttribute("hidden", "");
@@ -7849,7 +12324,8 @@ async function openResearch() {
 
     try {
       const chap = await theoFetchJson(THEO_API + "/" + encodeURIComponent(apiBook) + "/" + currentChapter + ".json");
-      const places = (chap.chapter && chap.chapter.places) || [];
+      let places = (chap.chapter && chap.chapter.places) || [];
+      places.sort((a, b) => ((a.verses && a.verses[0]) || 99) - ((b.verses && b.verses[0]) || 99));
       const coords = places.map(placeCoords).filter(Boolean);
       const shared = coords.length >= 2 && coords.every((c) => sameMapPoint(c, coords[0]));
       chapterEl.innerHTML = chapterWalkHtml(places) + renderPlaceButtons(places, "No named places in this chapter’s Theographic file.");
@@ -7857,8 +12333,8 @@ async function openResearch() {
       statusEl.textContent = !places.length
         ? "Places · none listed for this chapter. Use Search."
         : shared
-          ? ("Places · " + places.length + " in this chapter. Shared map point — no walk distance in the file.")
-          : ("Places · " + places.length + " in this chapter. Tap one for map and notes.");
+          ? ("Places · " + places.length + " in this chapter. Shared map point — no walk distance.")
+          : ("Places · " + places.length + " in this chapter. Tap one for map.");
       loadTheoPlacesIndex().catch(() => {});
     } catch (err) {
       chapterEl.innerHTML = `<p class="theme-note">Could not load chapter places. Internet is required the first time. Then Search still works if the index loaded.</p>`;
@@ -8201,6 +12677,28 @@ async function openResearch() {
     }
   }
 
+
+  async function showProphecyPanel() {
+    activeSource = "prophecy";
+    preferred = "prophecy";
+    overlay.querySelectorAll(".research-src").forEach(btn => {
+      const active = btn.dataset.id === "prophecy";
+      btn.style.background = active ? "var(--accent)" : "var(--bg)";
+      btn.style.color = active ? "#111" : "var(--text)";
+    });
+    statusEl.textContent = "Messianic / prophetic catalog";
+    bodyEl.innerHTML = `
+      <div style="padding:0.8rem 0;line-height:1.55">
+        <p><strong>Search recognized Messianic and prophetic passages</strong></p>
+        <p>Free, searchable collection of the 191 Messianic prophecies catalogued by J. Barton Payne (the standard scholarly list). Filter or search by book, chapter, and verse.</p>
+        <p><a href="https://www.wineofcana.com/" target="_blank" rel="noopener" style="display:inline-block;margin:0.6rem 0;padding:0.55rem 1rem;background:var(--accent);color:#111;border-radius:8px;text-decoration:none;font-weight:600">Open Messianic Prophecies Explorer</a></p>
+        <p style="color:var(--text-dim);font-size:0.92em">Current context: <strong>${escapeHtml(bookName)} ${currentChapter}</strong>. On the site, search or browse by reference (example: ${escapeHtml(bookName)} ${currentChapter}). Nothing is saved in this app; use the link for research, then return here to mark verses if you choose.</p>
+        <p style="color:var(--text-dim);font-size:0.9em;margin-top:1rem">Tip: the Light Blue (Prophecy) color suggestions on a verse-number tap have also been expanded with more prophetic language markers. Suggestions still require your explicit Keep before anything is saved.</p>
+      </div>
+    `;
+    bodyHasContent = true;
+  }
+
   async function loadSource(sourceId) {
     if (sourceId === "theme") {
       await showThemePanel();
@@ -8212,6 +12710,10 @@ async function openResearch() {
     }
     if (sourceId === "people") {
       await showPeoplePanel();
+      return;
+    }
+    if (sourceId === "prophecy") {
+      await showProphecyPanel();
       return;
     }
     // Save previous source position only if we actually had content on screen
@@ -8378,7 +12880,9 @@ function openHelp() {
         <p style="margin-bottom:1rem"><strong>Color precision</strong><br>
         Color and Analyze paint a speech frame (<em>God said</em>, <em>Jesus saith</em>) when that is the subject — not the whole quote. Tap a color chip for the saved span, Unpaint, or Shrink speech colors to frames. Bare <em>spirit / beast / serpent</em> ask for a sense first. Holy Spirit paints yellow, Antichrist figure paints pink, and Satan paints grey. The other choice leaves the word unpainted. Review by color lists the painted words.</p>
         <p style="margin-bottom:1rem"><strong>Verse tools</strong><br>
-        Each verse keeps a compact row: colored dots if a note, cross-ref, chain, or color is stored. Tap <strong>Tools</strong> for Analyze, Color, Note, Cross-refs, Chains, and Then-Now. Tap a green/color dot to open that tool directly.</p>
+        Each verse keeps a compact row: colored dots if a note, cross-ref, chain, or color is stored. Tap <strong>Tools</strong> for Analyze, Color, Note, Cross-refs, Chains, Then-Now, Places, <strong>Chapter notes</strong>, and <strong>Chapter study</strong>. Tap a green/color dot to open that tool directly.<br>
+        <strong>Chapter notes</strong> opens this chapter’s verse-note list in one tap (filter already set). Gold <strong>Back to verse</strong> returns to the verse you left. From the list, <strong>Edit this note</strong> (in Read mode) or a row opens the note so you can correct it then and there.<br>
+        <strong>Chapter study</strong> opens the same Chapter study screen as Menu → Chapter study, from the same Tools row.</p>
         <p style="margin-bottom:1rem"><strong>Color a few words (segment)</strong><br>
         1. Long-press the verse and drag to select only the words you want.<br>
         2. Lift your finger (keep the selection visible a moment).<br>
@@ -8388,9 +12892,18 @@ function openHelp() {
         <p style="margin-bottom:1rem"><strong>Shared notes</strong><br>
         Note → type → add other refs (gen.1.3 or Genesis 1:3) → Add links → Save Note.</p>
 
+        <p style="margin-bottom:1rem"><strong>Chapter study</strong><br>
+        Menu → <strong>Chapter study</strong> opens the chapter on screen as one session. Verses, verse notes, and the chapter summary stay on that session. Use Prev, Next, First, Last, or the verse number menu to move. The working verse stays the same in all three views. A private note saved empty is cleared. A shared note edited here updates every verse it is linked to. Images stay on the note. Close returns to that verse in reading. Menu → Verse notes, Summary notes, and Book summary are unchanged.</p>
+
         <p style="margin-bottom:1rem"><strong>Find your verse notes</strong><br>
         Menu → <strong>Verse notes</strong>. Filter matches the note text and the verse reference.
-        Tap a row to open that verse and the note. Shared notes appear once with every linked verse listed.</p>
+        Tap a row to open that verse and the note. Shared notes appear once with every linked verse listed.<br>
+        <strong>Read these notes</strong> shows that same page on screen. <strong>Copy these notes</strong> and <strong>Print these notes</strong> use it too. Each note keeps its verse number, then the note as written, with a blank line between notes.<br>
+        <strong>Open</strong> under a note goes to that verse. <strong>Back to notes</strong> returns to the same place in the list or the reading page.<br>
+        <strong>Chapter summary</strong> opens the summary for the chapter on screen. <strong>Back to verse notes</strong> returns to the same note. <strong>Back to chapter summary</strong> returns to the same answer box.<br>
+        On a verse note, <strong>Chapter summary</strong> opens that chapter’s summary. <strong>Back to</strong> the verse returns to the same cursor.<br>
+        On a chapter summary, the gold <strong>Verse notes</strong> button stays on screen. It returns to the verse that was on screen, with the Note button green when that verse has a note. On verse notes, the gold <strong>Back to chapter summary</strong> button stays on screen and returns to the same answer box.<br>
+        From any verse: Tools → <strong>Chapter notes</strong> or <strong>Chapter study</strong> without going through Menu. Gold hop buttons keep your place between verse, verse notes, and chapter summary.</p>
 
         <p style="margin-bottom:1rem"><strong>General notes</strong><br>
         Menu → <strong>General notes</strong>. New note needs a title. Filter matches the title and the note body.
@@ -8398,6 +12911,8 @@ function openHelp() {
 
         <p style="margin-bottom:1rem"><strong>Summary notes</strong><br>
         Menu → <strong>Summary notes</strong>. A chapter note locks the four questions, each with this chapter’s reference, and each has its own answer box. The question lines do not change.<br>
+        <strong>Read these notes</strong>, <strong>Copy these notes</strong>, and <strong>Print these notes</strong> use the notes on screen, in order. Each note keeps its title, then the note as written, with a blank line between notes.<br>
+        <strong>Edit this note</strong> opens that summary. Save or Cancel returns to the same place in the reading page.<br>
         Menu → <strong>Book summary</strong> opens this book. The five questions use the same locked lines and answer boxes. Chapter summaries stay on that screen, in order. A missing chapter stays marked not written.<br>
         Menu → <strong>Print or copy</strong>. Title, size, and bold are already set. Chapter notes print as one document. A general note prints alone, with its image. A chapter summary, a book’s chapter summaries, and the book summary each have their own page.<br>
         <strong>Summary</strong> in Controls opens this chapter’s note. <strong>Minimize</strong> saves it and leaves a chip beside Controls. Tap the chip to return to the same answer box.<br>
@@ -8501,3 +13016,131 @@ function openAbout() {
 
 // ---------- Start ----------
 document.addEventListener('DOMContentLoaded', init);
+
+// ---------- Chapter search + verse nav (inside verse Tools) ----------
+let chapterSearchState = { term: '', matches: [] };
+
+function setupVerseNavDelegation() {
+  document.addEventListener('click', (e) => {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+    if (btn.classList.contains('search-go')) {
+      const row = btn.closest('.verse-nav-row');
+      const input = row ? row.querySelector('.chapter-search') : null;
+      const term = input ? input.value.trim() : '';
+      // Sync all inputs
+      document.querySelectorAll('.chapter-search').forEach((inp) => { inp.value = term; });
+      applyChapterSearch(term);
+    } else if (btn.classList.contains('search-clear')) {
+      document.querySelectorAll('.chapter-search').forEach((inp) => { inp.value = ''; });
+      applyChapterSearch('');
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.target.classList && e.target.classList.contains('chapter-search') && e.key === 'Enter') {
+      e.preventDefault();
+      const term = e.target.value.trim();
+      document.querySelectorAll('.chapter-search').forEach((inp) => { inp.value = term; });
+      applyChapterSearch(term);
+    }
+  });
+  document.addEventListener('change', (e) => {
+    if (e.target.classList && e.target.classList.contains('nav-verse-select')) {
+      const num = Number(e.target.value);
+      if (num) jumpToVerseNum(num);
+    }
+  });
+}
+
+function getChapterVerses() {
+  const book = books.find(b => b.id === currentBookId);
+  if (!book) return [];
+  const ch = (book.chapters || []).find(c => Number(c.number) === Number(currentChapter));
+  return ch ? (ch.verses || []) : [];
+}
+
+function verseElByNum(num) {
+  const key = bible.verseKey(currentBookId, currentChapter, num);
+  return document.getElementById('v-' + String(key).replace(/\./g, '-'));
+}
+
+function jumpToVerseNum(num) {
+  const el = verseElByNum(num);
+  if (el) {
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+}
+
+function updateVerseSelect(optionsNums) {
+  const html = optionsNums.map(n => '<option value="' + n + '">' + n + '</option>').join('');
+  document.querySelectorAll('.nav-verse-select').forEach((sel) => {
+    const current = sel.value;
+    sel.innerHTML = html;
+    if (optionsNums.includes(Number(current))) sel.value = current;
+    else if (optionsNums.length) sel.value = String(optionsNums[0]);
+  });
+}
+
+function applyChapterSearch(term) {
+  // Clear previous highlights and marks
+  document.querySelectorAll('.verse.search-hit').forEach(el => el.classList.remove('search-hit'));
+  document.querySelectorAll('.search-mark').forEach(m => {
+    const parent = m.parentNode;
+    if (parent) {
+      parent.replaceChild(document.createTextNode(m.textContent), m);
+      if (parent.normalize) parent.normalize();
+    }
+  });
+
+  chapterSearchState = { term: term || '', matches: [] };
+
+  const allVerses = getChapterVerses().map(v => Number(v.number));
+
+  if (!term || term.length < 2) {
+    updateVerseSelect(allVerses);
+    return;
+  }
+
+  const lower = term.toLowerCase();
+  const matches = [];
+  document.querySelectorAll('.verse').forEach((verse) => {
+    const textEl = verse.querySelector('.verse-text');
+    if (!textEl) return;
+    const plain = textEl.textContent || '';
+    if (plain.toLowerCase().includes(lower)) {
+      verse.classList.add('search-hit');
+      markInElement(textEl, term);
+      const num = Number((verse.dataset.key || '').split('.').pop());
+      if (num) matches.push(num);
+    }
+  });
+
+  chapterSearchState.matches = matches;
+  if (matches.length) {
+    updateVerseSelect(matches);
+    jumpToVerseNum(matches[0]);
+    showAppStatus(matches.length + ' match' + (matches.length === 1 ? '' : 'es') + ' — select lists only matches', 'ok');
+  } else {
+    updateVerseSelect(allVerses);
+    showAppStatus('No matches in this chapter', 'ok');
+  }
+}
+
+function markInElement(el, term) {
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null);
+  const lower = term.toLowerCase();
+  let node;
+  while ((node = walker.nextNode())) {
+    const idx = node.textContent.toLowerCase().indexOf(lower);
+    if (idx >= 0) {
+      const range = document.createRange();
+      range.setStart(node, idx);
+      range.setEnd(node, idx + term.length);
+      const mark = document.createElement('span');
+      mark.className = 'search-mark';
+      try { range.surroundContents(mark); } catch (_) {}
+      break;
+    }
+  }
+}
+

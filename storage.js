@@ -3,7 +3,7 @@
 */
 
 const DB_NAME = 'nasb-study-db';
-const DB_VERSION = 11;
+const DB_VERSION = 12;
 
 let db = null;
 
@@ -69,6 +69,10 @@ export function openDB() {
       if (!database.objectStoreNames.contains('summaryNotes')) {
         // Chapter and book summaries. Not tied to a verse.
         database.createObjectStore('summaryNotes', { keyPath: 'id' });
+      }
+      if (!database.objectStoreNames.contains('literaryStructures')) {
+        // User-saved literary structure outlines for chapters. key = "bookId.chapter"
+        database.createObjectStore('literaryStructures', { keyPath: 'key' });
       }
     };
     req.onsuccess = (e) => {
@@ -183,24 +187,28 @@ export async function getNoteRecord(key) {
   });
 }
 
-export async function setNote(key, text, imageIds) {
+export async function setNote(key, text, imageIds, range) {
   await openDB();
   const ids = Array.isArray(imageIds) ? imageIds.filter(Boolean) : null;
+  const hasRangeArg = arguments.length >= 4;
+  const rangeStr = hasRangeArg ? String(range || '').trim() : null;
   return new Promise((res, rej) => {
-    const emptyText = !text || !String(text).trim();
-    const emptyImgs = !ids || !ids.length;
-    if (emptyText && emptyImgs) {
-      const r = tx('notes', 'readwrite').delete(key);
-      r.onsuccess = () => res();
-      r.onerror = () => rej(r.error);
-    } else {
-      const rec = { key, text: text || '' };
-      if (ids) rec.imageIds = ids;
-      else rec.imageIds = [];
-      const r = tx('notes', 'readwrite').put(rec);
-      r.onsuccess = () => res();
-      r.onerror = () => rej(r.error);
-    }
+    const transaction = db.transaction('notes', 'readwrite');
+    transaction.oncomplete = () => res();
+    transaction.onerror = () => rej(transaction.error);
+    transaction.onabort = () => rej(transaction.error || new Error('Note save did not finish'));
+    const store = transaction.objectStore('notes');
+    const getReq = store.get(key);
+    getReq.onsuccess = () => {
+      const existing = getReq.result || {};
+      const finalRange = hasRangeArg ? rangeStr : (existing.range || '');
+      const emptyText = !text || !String(text).trim();
+      const emptyImgs = !ids || !ids.length;
+      const emptyRange = !finalRange;
+      if (emptyText && emptyImgs && emptyRange) store.delete(key);
+      else store.put({ key, text: text || '', imageIds: ids || [], range: finalRange });
+    };
+    getReq.onerror = () => rej(getReq.error);
   });
 }
 
@@ -373,18 +381,22 @@ export async function saveSharedNote(note) {
   if (!note.id) note.id = newSharedId();
   if (!Array.isArray(note.verseKeys)) note.verseKeys = [];
   return new Promise((res, rej) => {
-    const r = tx('sharedNotes', 'readwrite').put(note);
-    r.onsuccess = () => res(note);
-    r.onerror = () => rej(r.error);
+    const transaction = db.transaction('sharedNotes', 'readwrite');
+    transaction.oncomplete = () => res(note);
+    transaction.onerror = () => rej(transaction.error);
+    transaction.onabort = () => rej(transaction.error || new Error('Shared note save did not finish'));
+    transaction.objectStore('sharedNotes').put(note);
   });
 }
 
 export async function deleteSharedNote(id) {
   await openDB();
   return new Promise((res, rej) => {
-    const r = tx('sharedNotes', 'readwrite').delete(id);
-    r.onsuccess = () => res();
-    r.onerror = () => rej(r.error);
+    const transaction = db.transaction('sharedNotes', 'readwrite');
+    transaction.oncomplete = () => res();
+    transaction.onerror = () => rej(transaction.error);
+    transaction.onabort = () => rej(transaction.error || new Error('Shared note delete did not finish'));
+    transaction.objectStore('sharedNotes').delete(id);
   });
 }
 
@@ -459,7 +471,36 @@ export async function getAllSummaryNotes() {
   });
 }
 
-export async function saveSummaryNote(note) {
+function summaryTitleKey(note) {
+  const kind = note && note.kind === 'book' ? 'book' : 'chapter';
+  const title = String(note && note.title || '').trim().toLowerCase();
+  return title ? (kind + '\n' + title) : '';
+}
+
+function earlierSummary(a, b) {
+  const ta = Date.parse(a && a.createdAt || '') || 0;
+  const tb = Date.parse(b && b.createdAt || '') || 0;
+  if (ta !== tb) return ta - tb;
+  return String(a && a.id || '').localeCompare(String(b && b.id || ''));
+}
+
+export async function collapseDuplicateSummaryNotes() {
+  const list = await getAllSummaryNotes();
+  const groups = new Map();
+  for (const note of list) {
+    const key = summaryTitleKey(note);
+    if (!key || !note.id) continue;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(note);
+  }
+  for (const notes of groups.values()) {
+    if (notes.length < 2) continue;
+    notes.sort(earlierSummary);
+    for (const extra of notes.slice(1)) await deleteSummaryNote(extra.id);
+  }
+}
+
+export async function saveSummaryNote(note, options) {
   await openDB();
   const now = new Date().toISOString();
   if (!note.id) note.id = newSummaryNoteId();
@@ -472,6 +513,19 @@ export async function saveSummaryNote(note) {
   if (note.legacyText != null) note.legacyText = String(note.legacyText);
   if (Array.isArray(note.answers)) {
     note.answers = note.answers.map(a => (a == null ? '' : String(a)));
+  }
+  const key = summaryTitleKey(note);
+  if (key && !(options && options.keepId)) {
+    const same = (await getAllSummaryNotes()).filter((n) => summaryTitleKey(n) === key);
+    if (same.length) {
+      same.sort(earlierSummary);
+      const keep = same[0];
+      note.id = keep.id;
+      if (keep.createdAt) note.createdAt = keep.createdAt;
+      for (const extra of same) {
+        if (extra.id !== keep.id) await deleteSummaryNote(extra.id);
+      }
+    }
   }
   return new Promise((res, rej) => {
     const r = tx('summaryNotes', 'readwrite').put(note);
@@ -660,6 +714,8 @@ export async function exportAllData() {
     getAllNoteImages(),
     getAllSummaryNotes()
   ]);
+  await collapseDuplicateSummaryNotes();
+  const summaryNotesClean = await getAllSummaryNotes();
 
   const imagesOut = [];
   for (const img of (noteImages || [])) {
@@ -681,7 +737,7 @@ export async function exportAllData() {
     wordMarks,
     chains,
     generalNotes,
-    summaryNotes,
+    summaryNotes: summaryNotesClean,
     noteImages: imagesOut
   };
 }
@@ -770,8 +826,9 @@ export async function importAllData(data, { replace = true } = {}) {
 
   if (Array.isArray(data.summaryNotes)) {
     for (const note of data.summaryNotes) {
-      if (note && note.id) await saveSummaryNote(note);
+      if (note && note.id) await saveSummaryNote(note, { keepId: true });
     }
+    await collapseDuplicateSummaryNotes();
   }
 
   if (Array.isArray(data.noteImages)) {
@@ -978,6 +1035,39 @@ async function importNoteImage(row) {
     if (!db.objectStoreNames.contains('noteImages')) return res();
     const r = tx('noteImages', 'readwrite').put(rec);
     r.onsuccess = () => res(rec);
+    r.onerror = () => rej(r.error);
+  });
+}
+
+// ---------- Literary structures (user-saved chapter outlines) ----------
+export async function saveLiteraryStructure(key, outlineText) {
+  await openDB();
+  const rec = {
+    key,
+    outlineText: String(outlineText || '').trim(),
+    savedAt: new Date().toISOString()
+  };
+  return new Promise((res, rej) => {
+    const r = tx('literaryStructures', 'readwrite').put(rec);
+    r.onsuccess = () => res(rec);
+    r.onerror = () => rej(r.error);
+  });
+}
+
+export async function getLiteraryStructureUser(key) {
+  await openDB();
+  return new Promise((res, rej) => {
+    const r = tx('literaryStructures').get(key);
+    r.onsuccess = () => res(r.result || null);
+    r.onerror = () => rej(r.error);
+  });
+}
+
+export async function deleteLiteraryStructure(key) {
+  await openDB();
+  return new Promise((res, rej) => {
+    const r = tx('literaryStructures', 'readwrite').delete(key);
+    r.onsuccess = () => res();
     r.onerror = () => rej(r.error);
   });
 }
